@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 
-from flask import Flask, request, render_template, jsonify
+import hashlib
+from hmac import compare_digest
+
+from flask import Flask, jsonify, make_response, redirect, request, render_template, session, url_for
 
 from dialer.multichannel import GearmanDialer, DialerJobError
 
-from settings.default import WEBSOCKET_SERVER
+from settings.default import OML_INTERNAL_SECRET, WEBSOCKET_SERVER
 
 SYNC_OMNILEADS_TRUE_VALUES = {'1', 'true', 't', 'yes', 'y', 'on'}
 
@@ -24,6 +27,12 @@ def _normalize_sync_omnileads(value):
 
 
 app = Flask(__name__)
+# Derivada del secret interno: no requiere otra variable y rotar el secret invalida las sesiones
+app.secret_key = hashlib.sha256(b'omnidialer-admin:' + OML_INTERNAL_SECRET.encode()).hexdigest()
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+)
 
 DIALER = GearmanDialer
 
@@ -157,7 +166,47 @@ def add_amd_event():
 
 
 # HTMX endpoints & UI related code
-app.jinja_env.globals['WEBSOCKET_SERVER'] = WEBSOCKET_SERVER
+app.jinja_env.globals['WEBSOCKET_SERVER'] = f"{WEBSOCKET_SERVER.rstrip('/')}/{OML_INTERNAL_SECRET}"
+
+
+def _is_admin_path(path):
+    return path == '/' or path.startswith('/htmx/')
+
+
+def _is_valid_secret(secret):
+    if not OML_INTERNAL_SECRET or not secret:
+        return False
+    return compare_digest(secret.encode(), OML_INTERNAL_SECRET.encode())
+
+
+@app.before_request
+def require_admin_login():
+    """La vista admin requiere login con OML_INTERNAL_SECRET. Las rutas API no se tocan."""
+    if not _is_admin_path(request.path) or session.get('authenticated'):
+        return None
+    if request.headers.get('HX-Request'):
+        response = make_response('', 401)
+        response.headers['HX-Redirect'] = url_for('login')
+        return response
+    return redirect(url_for('login'))
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    error = None
+    if request.method == 'POST':
+        if _is_valid_secret(request.form.get('secret', '')):
+            session.clear()
+            session['authenticated'] = True
+            return redirect(url_for('index'))
+        error = 'Invalid secret'
+    return render_template('login.html', error=error), (401 if error else 200)
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
 
 
 # TODO: move this endpoint to the workers
@@ -203,4 +252,4 @@ def manage_dialer():
 
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=1440, debug=True)
+    app.run(host='0.0.0.0', port=1440, debug=False)  # Usar debug=True para dev
