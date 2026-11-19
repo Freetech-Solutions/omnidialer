@@ -32,6 +32,7 @@ services:
     environment:
       - GEARMAN_JOB_SERVERS=${GEARMAN_JOB_SERVERS}
       - WEBSOCKET_SERVER=${WEBSOCKET_SERVER}
+      - OML_INTERNAL_SECRET=${OML_INTERNAL_SECRET}
 
   listener:
     build:
