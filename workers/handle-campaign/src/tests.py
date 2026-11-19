@@ -1229,7 +1229,8 @@ class DialModePacingTests(unittest.TestCase):
         self._mock_pacing_inputs(
             agents_score=2.0, active=2, max_channels=10, ringing=2, oncall=0)
         AverageWorker.get_predictive_model = MagicMock(return_value=True)
-        AverageWorker.get_boost_factor = MagicMock(return_value=2.0)
+        # boost=1 → target=a_free; con boost>1 el target sube y ya no está "at target"
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.0)
         snapshot_mock = MagicMock(return_value={
             'a_free': 2,
             'total_ready': 2,
@@ -1250,7 +1251,7 @@ class DialModePacingTests(unittest.TestCase):
             'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
             'details': [],
         })
-        # warm-up → progressive R=1 → target=2, unassigned=2 → 0
+        # warm-up + boost=1 → target=2, unassigned=2 → 0
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
         self.assertEqual(allowed, 0)
         AverageWorker.get_boost_factor.assert_called()
@@ -1291,14 +1292,48 @@ class DialModePacingTests(unittest.TestCase):
             'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
             'details': [],
         })
-        # warm-up R=1: target=3, unassigned=0 → 3 (from snapshot a_free, not agents_score mock)
+        # warm-up boost=1: target=3, unassigned=0 → 3 (from snapshot a_free)
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
         self.assertEqual(allowed, 3)
         snapshot_mock.assert_called_once_with(self.campaign_id)
         AverageWorker.get_number_available_agents.assert_not_called()
 
+    def test_allowed_parallel_predictive_warmup_uses_campaign_boost(self):
+        """Warm-up aplica initial_boost_factor (no R=1 forzado)."""
+        self._set_power_keys()
+        self._mock_pacing_inputs(
+            agents_score=2.0, active=0, max_channels=20, ringing=0, oncall=0)
+        AverageWorker.get_predictive_model = MagicMock(return_value=True)
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.5)
+        AverageWorker.get_campaign_agent_snapshot = MagicMock(return_value={
+            'a_free': 2,
+            'total_ready': 2,
+            'a_oncall': 0.0,
+            'a_postcall': 0.0,
+            'a_pause_acw': 0.0,
+            'a_busy': 0.0,
+            'total_oncall': 0,
+            'total_postcall': 0,
+            'total_pause_acw': 0,
+            'busy_agents': [],
+        })
+        AverageWorker.get_campaign_att_count = MagicMock(return_value=0)
+        AverageWorker.get_campaign_drop_rate = MagicMock(return_value=None)
+        AverageWorker.get_campaign_p_hit = MagicMock(return_value=None)
+        AverageWorker.get_campaign_a_expected = MagicMock(return_value={
+            'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
+            'details': [],
+        })
+        # boost=1.5 → target=ceil(2*1.5)=3, unassigned=0 → 3
+        allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
+        self.assertEqual(allowed, 3)
+        pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
+        self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_WARMUP')
+        self.assertEqual(pub_kwargs['REASON'], 'warmup')
+        self.assertEqual(pub_kwargs['C_DIAL'], 3)
+
     def test_allowed_parallel_predictive_warmup_ready_ignores_oncall(self):
-        """Warm-up R=1: READY must dial even if another agent is ONCALL."""
+        """Warm-up con boost: READY marca aunque otro agente esté ONCALL."""
         self._set_power_keys()
         self._mock_pacing_inputs(
             agents_score=1.0, active=1, max_channels=5, ringing=0, oncall=1)
@@ -1323,11 +1358,12 @@ class DialModePacingTests(unittest.TestCase):
             'a_expected': 0.9, 't_ring': 6.0, 'aht': 50.0, 'att': 30.0, 'acw': 20.0,
             'details': [],
         })
+        # boost=1.5 → target=ceil(1*1.5)=2, unassigned=0 → 2
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
-        self.assertEqual(allowed, 1)
+        self.assertEqual(allowed, 2)
         pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
         self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_WARMUP')
-        self.assertEqual(pub_kwargs['C_DIAL'], 1)
+        self.assertEqual(pub_kwargs['C_DIAL'], 2)
 
     def test_resolve_dial_mode_predictive_disabled_by_ff(self):
         self._set_power_keys()

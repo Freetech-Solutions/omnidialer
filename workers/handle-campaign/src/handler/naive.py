@@ -4740,7 +4740,8 @@ class AverageWorker(DialerWorker):
           γ ≤ 1: floor(((A_free + A_expected - C_ringing * P_hit) / P_hit) * γ)
         luego apply_channel_caps(C_dial, max_channels - active).
 
-        Warm-up / sin P_hit: progresivo R=1.
+        Warm-up: progresivo con boost de campaña (initial_boost_factor).
+        Sin P_hit (fallback): progresivo R=1.
         Kill-switch latched (streak ≥ K): progresivo con boost de campaña
         (target = READY × initial_boost_factor), no R=1 forzado.
         Aggressiveness = initial_boost_factor (techo de gamma en zona sana).
@@ -4849,11 +4850,11 @@ class AverageWorker(DialerWorker):
         )
 
         if decision['use_progressive_r1']:
-            # throttle_streak: progresivo con boost de campaña (GUI).
-            # warmup / p_hit_unavailable: sigue R=1 estricto.
+            # throttle_streak / warmup: progresivo con boost de campaña (GUI).
+            # p_hit_unavailable: sigue R=1 estricto.
             progressive_boost = (
                 aggressiveness
-                if decision.get('reason') == 'throttle_streak'
+                if decision.get('reason') in ('throttle_streak', 'warmup')
                 else 1.0
             )
             logger.debug(
