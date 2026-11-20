@@ -206,10 +206,11 @@ def decide_predictive_pace(
     Returns dict:
       mode: warmup | predictive | throttled | progressive_fallback
       gamma, c_dial, reason
-      use_progressive_r1: bool — caller should dial with progressive boost=1.0
+      use_progressive_r1: bool — caller should dial progressive (boost según reason)
 
     force_throttle: hard kill-switch (streak ≥ K / latch) → progressive
-    (caller aplica boost de campaña; warmup/sin P_hit siguen R=1).
+    (caller aplica boost de campaña). Warmup también usa boost de campaña;
+    sin P_hit sigue R=1 en el caller.
     Si D ≥ D_max y no force_throttle: soft hold con γ = gamma_floor y ratio ≤ 1×.
     max_dial_ratio: tope global de sobremarcado (≤0 desactiva).
     """

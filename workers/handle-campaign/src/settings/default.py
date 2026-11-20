@@ -41,6 +41,19 @@ MAX_ABANDON_RATE = float(os.getenv('DIALER_MAX_ABANDON_RATE', '0.03'))
 WARM_UP_SAMPLE_SIZE = int(os.getenv('DIALER_WARM_UP_SAMPLE_SIZE', '50'))
 # Target cadence for predictive evaluation ticks (milliseconds)
 PREDICTIVE_TICK_MS = int(os.getenv('DIALER_PREDICTIVE_TICK_MS', '1000'))
+# Short TTL for CAMPAIGN-AGENTS member list (Redis) / SQL membership dict (legacy)
+AGENT_QUEUE_CACHE_TTL_SEC = int(os.getenv('DIALER_AGENT_QUEUE_CACHE_TTL_SEC', '5'))
+# Membership from Redis (CAMPAIGN-AGENTS + campaigns:active); false = SQL (default)
+_raw_membership_redis = os.getenv(
+    'DIALER_AGENT_MEMBERSHIP_FROM_REDIS', 'false',
+).strip().lower()
+AGENT_MEMBERSHIP_FROM_REDIS = _raw_membership_redis in ('1', 'true', 'yes', 'on')
+# Short TTL for campaigns:active SET (Redis membership path); keep low for multi-camp
+ACTIVE_CAMPAIGNS_CACHE_TTL_SEC = int(
+    os.getenv('DIALER_ACTIVE_CAMPAIGNS_CACHE_TTL_SEC', '1'),
+)
+# TTL for campaign config SQL (max_channels, boost, predictive_model flag)
+CAMPAIGN_CACHE_TTL_SEC = int(os.getenv('DIALER_CAMPAIGN_CACHE_TTL_SEC', '15'))
 # Floor for P_hit used by pacing helpers (anti-división / anti-explosión)
 HIT_RATE_FLOOR = float(os.getenv('DIALER_HIT_RATE_FLOOR', '0.05'))
 # EWMA alpha for DROP_RATE_EWMA (symmetric: toward 1 on abandon, 0 on hit).

@@ -51,6 +51,10 @@ from settings.default import (
     MAX_ABANDON_RATE,
     WARM_UP_SAMPLE_SIZE,
     PREDICTIVE_TICK_MS,
+    AGENT_QUEUE_CACHE_TTL_SEC,
+    AGENT_MEMBERSHIP_FROM_REDIS,
+    ACTIVE_CAMPAIGNS_CACHE_TTL_SEC,
+    CAMPAIGN_CACHE_TTL_SEC,
     HIT_RATE_FLOOR,
     DROP_RATE_ALPHA,
     DEFAULT_ART_SEC,
@@ -1012,6 +1016,20 @@ class AverageWorker(DialerWorker):
             logger.exception("agendas_decrement failed camp=%s delta=%s", id_campaign, delta)
 
     @classmethod
+    def _invalidate_agent_membership_cache(cls):
+        """Drop membership caches that depend on campaigns:active / queue assign."""
+        for name in (
+            '_get_agent_ids_campaign_sql_cached',
+            '_get_active_campaign_ids_cached',
+            '_get_campaign_agent_member_ids',
+            'get_agent_ids_campaign',
+        ):
+            try:
+                getattr(cls, name).cache_clear()
+            except AttributeError:
+                pass
+
+    @classmethod
     def rebuild_active_campaigns_set(cls):
         cls.connect_redis_dialer()
         with cls.get_dialer_connection() as conn:
@@ -1025,6 +1043,7 @@ class AverageWorker(DialerWorker):
             for cid in active_ids:
                 pipe.hset(f'CAMP:{cid}:DISTRIBUTION', 'STATUS', '1')
         pipe.execute()
+        cls._invalidate_agent_membership_cache()
 
     @classmethod
     def allowed_calls_prority_percentage(
@@ -2314,7 +2333,8 @@ class AverageWorker(DialerWorker):
         return active_campaigns
 
     @classmethod
-    def get_agent_ids_campaign(cls, id_campaign):
+    def _get_agent_ids_campaign_sql(cls, id_campaign):
+        """Postgres OML: agents in campaign → count of active dialer queues."""
         with cls.get_oml_connection() as conn_oml:
             cursor_oml = conn_oml.cursor()
             TYPE_DIALER = 2
@@ -2340,6 +2360,102 @@ class AverageWorker(DialerWorker):
             return dict(cursor_oml.fetchall())
 
     @classmethod
+    @timed_lru_cache(seconds=ACTIVE_CAMPAIGNS_CACHE_TTL_SEC, maxsize=1)
+    def _get_active_campaign_ids_cached(cls):
+        """DB3 campaigns:active → frozenset[int] (short TTL; invalidate on status)."""
+        cls.connect_redis_dialer()
+        active = set()
+        for raw in cls.REDIS_DIALER_CONNECTION.smembers(cls.ACTIVE_CAMPAIGNS_SET) or ():
+            try:
+                active.add(int(raw))
+            except (TypeError, ValueError):
+                continue
+        return frozenset(active)
+
+    @classmethod
+    @timed_lru_cache(seconds=AGENT_QUEUE_CACHE_TTL_SEC, maxsize=128)
+    def _get_campaign_agent_member_ids(cls, id_campaign):
+        """DB0 OML:CAMPAIGN-AGENTS:{camp} → tuple of agent ids (not queue_count)."""
+        cls.connect_redis_oml()
+        cid = int(id_campaign)
+        agent_ids = []
+        for raw in cls.REDIS_OML_CONNECTION.smembers(
+            f'OML:CAMPAIGN-AGENTS:{cid}',
+        ) or ():
+            try:
+                agent_ids.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+        return tuple(agent_ids)
+
+    @classmethod
+    def _get_agent_ids_campaign_redis(cls, id_campaign):
+        """
+        Redis-only membership for pacing.
+
+        Cached: CAMPAIGN-AGENTS list + campaigns:active SET (short TTLs).
+        Fresh each call: AGENT-CAMPAIGNS ∩ active → queue_count (never cache
+        the final dict — avoids multi-camp stale weights across workers).
+        """
+        cls.connect_redis_oml()
+        cls.connect_redis_dialer()
+        cid = int(id_campaign)
+        agent_ids = cls._get_campaign_agent_member_ids(cid)
+        if not agent_ids:
+            return {}
+
+        active = set(cls._get_active_campaign_ids_cached())
+        # While this campaign is being paced, treat it as active even if the
+        # SET is briefly stale (avoids queue_count 0 → broken weights).
+        active.add(cid)
+
+        pipe = cls.REDIS_OML_CONNECTION.pipeline()
+        for agent_id in agent_ids:
+            pipe.smembers(f'OML:AGENT-CAMPAIGNS:{agent_id}')
+        camps_per_agent = pipe.execute()
+
+        result = {}
+        for agent_id, camps_raw in zip(agent_ids, camps_per_agent):
+            agent_camps = set()
+            for raw in camps_raw or ():
+                try:
+                    agent_camps.add(int(raw))
+                except (TypeError, ValueError):
+                    continue
+            # Agent is in CAMPAIGN-AGENTS for this camp → at least this queue.
+            agent_camps.add(cid)
+            queue_count = len(agent_camps & active)
+            result[agent_id] = max(1, queue_count)
+        return result
+
+    @classmethod
+    @timed_lru_cache(seconds=AGENT_QUEUE_CACHE_TTL_SEC, maxsize=128)
+    def _get_agent_ids_campaign_sql_cached(cls, id_campaign):
+        """SQL membership with short TTL (legacy path)."""
+        return cls._get_agent_ids_campaign_sql(id_campaign)
+
+    @classmethod
+    def get_agent_ids_campaign(cls, id_campaign):
+        """Queue membership for campaign agents (id → active dialer queue count).
+
+        Redis path (flag on): caches agent list + active SET separately;
+        queue_count recomputed every call from AGENT-CAMPAIGNS ∩ active.
+        SQL path (flag off): short TTL cache; invalidated when active set changes.
+
+        Agent STATUS still refreshed every snapshot tick via Redis pipeline.
+        """
+        if AGENT_MEMBERSHIP_FROM_REDIS:
+            try:
+                return cls._get_agent_ids_campaign_redis(id_campaign)
+            except Exception:
+                logger.exception(
+                    'Campaign %s: Redis membership failed; falling back to SQL',
+                    id_campaign,
+                )
+                return cls._get_agent_ids_campaign_sql_cached(id_campaign)
+        return cls._get_agent_ids_campaign_sql_cached(id_campaign)
+
+    @classmethod
     def get_campaign_agent_snapshot(cls, id_campaign):
         """
         Snapshot de agentes de la campaña para pacing predictivo.
@@ -2347,6 +2463,8 @@ class AverageWorker(DialerWorker):
         Incluye READY (A_free) y busy ONCALL / POSTCALL / PAUSE-ACW
         con elapsed desde OML:AGENT:{id} TIMESTAMP.
         Ponderación multi-cola: weight = 1 / queue_count (igual que READY).
+
+        Redis: un pipeline (HMGET STATUS/TIMESTAMP + EXISTS cooldown) por tick.
         """
         cls.connect_redis_oml()
         agents_distribution = cls.get_agent_ids_campaign(id_campaign)
@@ -2362,6 +2480,24 @@ class AverageWorker(DialerWorker):
         total_pause_acw = 0
         busy_agents = []
 
+        empty_snap = {
+            'a_free': 0,
+            'a_free_raw': 0.0,
+            'total_ready': 0,
+            'a_oncall': 0.0,
+            'a_postcall': 0.0,
+            'a_pause_acw': 0.0,
+            'a_busy': 0.0,
+            'total_oncall': 0,
+            'total_postcall': 0,
+            'total_pause_acw': 0,
+            'busy_agents': [],
+        }
+        if not agents_distribution:
+            return empty_snap
+
+        # Valid agents first so pipeline order matches processed rows.
+        agents_rows = []
         for id_agent, queue_count in agents_distribution.items():
             try:
                 queue_count = int(queue_count)
@@ -2369,19 +2505,46 @@ class AverageWorker(DialerWorker):
                 continue
             if queue_count <= 0:
                 continue
+            agents_rows.append((id_agent, queue_count))
 
-            weight = 1.0 / float(queue_count)
-            key = f'OML:AGENT:{id_agent}'
-            status, timestamp = cls.REDIS_OML_CONNECTION.hmget(
-                key, 'STATUS', 'TIMESTAMP')
+        if not agents_rows:
+            return empty_snap
+
+        pipe = cls.REDIS_OML_CONNECTION.pipeline()
+        for id_agent, _queue_count in agents_rows:
+            pipe.hmget(f'OML:AGENT:{id_agent}', 'STATUS', 'TIMESTAMP')
+            pipe.exists(f'acd:cooldown:agent:{id_agent}')
+        try:
+            pipe_results = pipe.execute()
+        except Exception:
+            logger.exception(
+                'Campaign %s: agent snapshot pipeline failed', id_campaign,
+            )
+            return empty_snap
+
+        # Each agent → [hmget_result, exists_result]
+        for idx, (id_agent, queue_count) in enumerate(agents_rows):
+            base = idx * 2
+            if base + 1 >= len(pipe_results):
+                break
+            hmget_result = pipe_results[base]
+            on_cooldown = pipe_results[base + 1]
+
+            if not hmget_result:
+                continue
+            try:
+                status, timestamp = hmget_result[0], hmget_result[1]
+            except (TypeError, IndexError, ValueError):
+                continue
             if not status:
                 continue
+
+            weight = 1.0 / float(queue_count)
 
             if status == 'READY':
                 # Wrapup / offer-failure cooldown ACD: no contar como libre.
                 try:
-                    if cls.REDIS_OML_CONNECTION.exists(
-                            f'acd:cooldown:agent:{id_agent}'):
+                    if on_cooldown:
                         continue
                 except Exception:
                     pass
@@ -3953,10 +4116,7 @@ class AverageWorker(DialerWorker):
                     )
 
     @classmethod
-    @timed_lru_cache(
-        seconds=int(os.getenv('DIALER_CAMPAIGN_CACHE_TTL_SEC', '15')),
-        maxsize=128,
-    )
+    @timed_lru_cache(seconds=CAMPAIGN_CACHE_TTL_SEC, maxsize=128)
     def get_campaign_max_available_channels(cls, id_campaign):
         with cls.get_dialer_connection() as conn_dialer:
             cursor_dialer = conn_dialer.cursor()
@@ -4027,10 +4187,7 @@ class AverageWorker(DialerWorker):
     DIAL_MODE_PREDICTIVE = 'predictive'
 
     @classmethod
-    @timed_lru_cache(
-        seconds=int(os.getenv('DIALER_CAMPAIGN_CACHE_TTL_SEC', '15')),
-        maxsize=128,
-    )
+    @timed_lru_cache(seconds=CAMPAIGN_CACHE_TTL_SEC, maxsize=128)
     def get_boost_factor(cls, id_campaign):
         with cls.get_dialer_connection() as conn_dialer:
             cursor_dialer = conn_dialer.cursor()
@@ -4040,10 +4197,7 @@ class AverageWorker(DialerWorker):
             return boost_factor
 
     @classmethod
-    @timed_lru_cache(
-        seconds=int(os.getenv('DIALER_CAMPAIGN_CACHE_TTL_SEC', '15')),
-        maxsize=128,
-    )
+    @timed_lru_cache(seconds=CAMPAIGN_CACHE_TTL_SEC, maxsize=128)
     def get_predictive_model(cls, id_campaign):
         with cls.get_dialer_connection() as conn_dialer:
             cursor_dialer = conn_dialer.cursor()
@@ -4113,7 +4267,8 @@ class AverageWorker(DialerWorker):
     @classmethod
     def _allowed_parallel_progressive(
             cls, id_campaign, active_channels, campaign_max_available_channels,
-            num_available_channels, boost_factor, mode_label='PROGRESSIVE'):
+            num_available_channels, boost_factor, mode_label='PROGRESSIVE',
+            snapshot=None):
         """
         Progressive pacing: target = A_free * boost_factor.
 
@@ -4125,10 +4280,17 @@ class AverageWorker(DialerWorker):
 
         active_channels sigue usado solo vía num_available_channels
         (headroom max_channels − OML:CALLS).
+
+        snapshot opcional: reusa get_campaign_agent_snapshot del caller
+        (p.ej. predictive fallback) y evita un segundo scan Redis.
         """
-        available_agents_score, total_agents_available = (
-            cls.get_number_available_agents(id_campaign)
-        )
+        if snapshot is not None:
+            available_agents_score = int(snapshot.get('a_free') or 0)
+            total_agents_available = int(snapshot.get('total_ready') or 0)
+        else:
+            available_agents_score, total_agents_available = (
+                cls.get_number_available_agents(id_campaign)
+            )
         logger.debug(
             "Campaign %s: mode=%s available_agents_score=%s total_agents_available=%s",
             id_campaign, mode_label, available_agents_score, total_agents_available
@@ -4578,7 +4740,8 @@ class AverageWorker(DialerWorker):
           γ ≤ 1: floor(((A_free + A_expected - C_ringing * P_hit) / P_hit) * γ)
         luego apply_channel_caps(C_dial, max_channels - active).
 
-        Warm-up / sin P_hit: progresivo R=1.
+        Warm-up: progresivo con boost de campaña (initial_boost_factor).
+        Sin P_hit (fallback): progresivo R=1.
         Kill-switch latched (streak ≥ K): progresivo con boost de campaña
         (target = READY × initial_boost_factor), no R=1 forzado.
         Aggressiveness = initial_boost_factor (techo de gamma en zona sana).
@@ -4687,11 +4850,11 @@ class AverageWorker(DialerWorker):
         )
 
         if decision['use_progressive_r1']:
-            # throttle_streak: progresivo con boost de campaña (GUI).
-            # warmup / p_hit_unavailable: sigue R=1 estricto.
+            # throttle_streak / warmup: progresivo con boost de campaña (GUI).
+            # p_hit_unavailable: sigue R=1 estricto.
             progressive_boost = (
                 aggressiveness
-                if decision.get('reason') == 'throttle_streak'
+                if decision.get('reason') in ('throttle_streak', 'warmup')
                 else 1.0
             )
             logger.debug(
@@ -4722,6 +4885,7 @@ class AverageWorker(DialerWorker):
                 num_available_channels,
                 boost_factor=progressive_boost,
                 mode_label=mode_label,
+                snapshot=snapshot,
             )
             cls._publish_campaign_pacing(id_campaign, C_DIAL=c_dial, **pacing_common)
             return c_dial
@@ -5769,6 +5933,7 @@ class AverageWorker(DialerWorker):
             cls.REDIS_DIALER_CONNECTION.sadd(cls.ACTIVE_CAMPAIGNS_SET, id_campaign)
         else:
             cls.REDIS_DIALER_CONNECTION.srem(cls.ACTIVE_CAMPAIGNS_SET, id_campaign)
+        cls._invalidate_agent_membership_cache()
 
         # 3. Trigger global recalculation. This function will handle any necessary backfill.
         cls.update_percentages_priority_campaigns()
