@@ -7,6 +7,7 @@ variables:
   DOCKER_HOST: tcp://docker:2375
   DOCKER_TLS_CERTDIR: ""
   DOCKER_DRIVER: overlay2
+  # Default IMAGE_VERSION is empty so GitLab shows it in the UI as optional
   IMAGE_VERSION: ""
 
 services:
@@ -34,25 +35,34 @@ test:
   services:
     - docker:20.10.15-dind-alpine3.15
   before_script:
+    - |-
+      # If IMAGE_VERSION is empty, calculate default
+      if [ -z "${IMAGE_VERSION}" ]; then
+        IMAGE_VERSION="$(date +%Y%m%d)-${CI_COMMIT_SHORT_SHA}"
+      fi
+      # Validate Docker tag format before any build/login/push
+      if ! printf '%s' "${IMAGE_VERSION}" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+        echo "Invalid IMAGE_VERSION: '${IMAGE_VERSION}'. Allowed: letters, digits, '_', '.', '-' (max 128, cannot start with '.' or '-')." >&2
+        exit 1
+      fi
+      echo "Using IMAGE_VERSION=${IMAGE_VERSION}"
     - apk add --no-cache docker-cli-buildx
   script:
     - echo "Building ${IMAGE_NAME}..."
     - ls -l ${DOCKERFILE_PATH}
     - docker buildx build --file=${DOCKERFILE_PATH} --tag=${IMAGE_NAME} ${BUILD_CONTEXT}
     - |-
-      IMAGE_VERSION="${IMAGE_VERSION:-$(date +%Y%m%d)-${CI_COMMIT_SHORT_SHA}}"
-      echo "Using IMAGE_VERSION=${IMAGE_VERSION}"
       echo "Pushing image ${IMAGE_NAME}..."
       if [ "${CI_COMMIT_BRANCH}" == "main" ]; then
         echo "${DOCKER_SECRET}" | docker login --username "${DOCKER_USERNAME}" --password-stdin
-        docker tag ${IMAGE_NAME} docker.io/omnileads/${IMAGE_NAME}:$IMAGE_VERSION
-        docker push docker.io/omnileads/${IMAGE_NAME}:$IMAGE_VERSION
-        echo "docker.io/omnileads/${IMAGE_NAME}:$IMAGE_VERSION"
+        docker tag "${IMAGE_NAME}" "docker.io/omnileads/${IMAGE_NAME}:${IMAGE_VERSION}"
+        docker push "docker.io/omnileads/${IMAGE_NAME}:${IMAGE_VERSION}"
+        echo "docker.io/omnileads/${IMAGE_NAME}:${IMAGE_VERSION}"
       else
         echo "${DOCKER_PASSWORD}" | docker login --username "${DOCKER_USER}" --password-stdin
-        docker tag ${IMAGE_NAME} docker.io/freetechsolutions/${IMAGE_NAME}:$IMAGE_VERSION
-        docker push docker.io/freetechsolutions/${IMAGE_NAME}:$IMAGE_VERSION
-        echo "docker.io/freetechsolutions/${IMAGE_NAME}:$IMAGE_VERSION"
+        docker tag "${IMAGE_NAME}" "docker.io/freetechsolutions/${IMAGE_NAME}:${IMAGE_VERSION}"
+        docker push "docker.io/freetechsolutions/${IMAGE_NAME}:${IMAGE_VERSION}"
+        echo "docker.io/freetechsolutions/${IMAGE_NAME}:${IMAGE_VERSION}"
       fi
   rules:
     - if: '$CI_COMMIT_REF_NAME =~ /build/'
