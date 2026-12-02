@@ -44,6 +44,8 @@ logger = logging.getLogger('omnidialer_metrics')
 REDIS_DIALER_SERVER = os.getenv('REDIS_DIALER_SERVER', 'redis')
 REDIS_DIALER_PORT = int(os.getenv('REDIS_DIALER_PORT', '6379'))
 REDIS_DIALER_DB = int(os.getenv('REDIS_DIALER_DB', '3'))
+REDIS_USERNAME = os.getenv('REDIS_USERNAME', 'omnileads')
+REDIS_PASSWORD = os.getenv('REDIS_PASSWORD', '')
 METRICS_PORT = int(os.getenv('DIALER_METRICS_PORT', '7099'))
 METRICS_ADDR = os.getenv('DIALER_METRICS_ADDR', '0.0.0.0')
 
@@ -252,12 +254,16 @@ class DialerPacingCollector(Collector):
 
 
 def connect_redis() -> redis.Redis:
-    return redis.Redis(
-        host=REDIS_DIALER_SERVER,
-        port=REDIS_DIALER_PORT,
-        db=REDIS_DIALER_DB,
-        decode_responses=True,
-    )
+    kwargs = {
+        'host': REDIS_DIALER_SERVER,
+        'port': REDIS_DIALER_PORT,
+        'db': REDIS_DIALER_DB,
+        'decode_responses': True,
+    }
+    if REDIS_PASSWORD:
+        kwargs['username'] = REDIS_USERNAME or 'omnileads'
+        kwargs['password'] = REDIS_PASSWORD
+    return redis.Redis(**kwargs)
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
