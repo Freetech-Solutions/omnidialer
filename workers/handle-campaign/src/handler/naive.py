@@ -210,6 +210,15 @@ REDIS_OML_SERVER = os.getenv('REDIS_OML_SERVER', 'oml-redis')
 REDIS_OML_PORT = os.getenv('REDIS_OML_PORT', '6379')
 
 REDIS_DIALER_DB = int(os.getenv('REDIS_DIALER_DB', 3))
+REDIS_USERNAME = os.getenv('REDIS_USERNAME', 'omnileads')
+REDIS_PASSWORD = os.getenv('REDIS_PASSWORD', '')
+
+
+def _redis_auth_kwargs():
+    if not REDIS_PASSWORD:
+        return {}
+    return {'username': REDIS_USERNAME or 'omnileads', 'password': REDIS_PASSWORD}
+
 
 POSTGRES_OML_SERVER = os.getenv('POSTGRES_OML_SERVER', 'oml-postgres')
 
@@ -1571,7 +1580,12 @@ class AverageWorker(DialerWorker):
     def connect_redis_oml(cls):
         if cls.REDIS_OML_CONNECTION is None:
             cls.REDIS_OML_CONNECTION = redis.Redis(
-                host=REDIS_OML_SERVER, port=REDIS_OML_PORT, decode_responses=True, db=0)
+                host=REDIS_OML_SERVER,
+                port=REDIS_OML_PORT,
+                decode_responses=True,
+                db=0,
+                **_redis_auth_kwargs(),
+            )
 
 
     @classmethod
@@ -1592,6 +1606,7 @@ class AverageWorker(DialerWorker):
                 port=int(REDIS_DIALER_PORT),
                 decode_responses=True,
                 db=REDIS_DIALER_DB,
+                **_redis_auth_kwargs(),
             )
 
     @classmethod
@@ -6604,7 +6619,7 @@ class SchedulerWorker(AverageWorker):
             db=REDIS_DIALER_DB,
             jobs_key='apscheduler.jobs',
             run_times_key='apscheduler.run_times',
-            # password=os.getenv('REDIS_DIALER_PASSWORD')
+            **_redis_auth_kwargs(),
         )
     }
     SCHEDULER = BackgroundScheduler(
@@ -6621,6 +6636,7 @@ class SchedulerWorker(AverageWorker):
             port=int(REDIS_DIALER_PORT),
             db=REDIS_DIALER_DB,
             decode_responses=True,
+            **_redis_auth_kwargs(),
         )
 
     @staticmethod
