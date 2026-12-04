@@ -18,6 +18,17 @@ EVENT_STREAM_DB = 2
 _stream_client = None
 
 
+def _redis_auth_kwargs():
+    """username/password for redis-py. Empty if REDIS_PASSWORD is unset."""
+    password = os.getenv('REDIS_PASSWORD', '')
+    if not password:
+        return {}
+    return {
+        'username': os.getenv('REDIS_USERNAME', '') or 'omnileads',
+        'password': password,
+    }
+
+
 def event_stream_maxlen() -> int:
     try:
         return int(os.getenv('OML_EVENT_STREAM_MAXLEN', DEFAULT_EVENT_STREAM_MAXLEN))
@@ -39,6 +50,7 @@ def get_stream_redis():
             port=port,
             db=EVENT_STREAM_DB,
             decode_responses=True,
+            **_redis_auth_kwargs(),
         )
         _stream_client.ping()
         return _stream_client

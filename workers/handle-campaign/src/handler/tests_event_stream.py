@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +35,35 @@ class EventStreamHelperTests(unittest.TestCase):
             es.notify_dialer_event({'type': 'DELETE', 'camp_id': 9}, publish_conn=pub_conn)
         stream_conn.execute_command.assert_called_once()
         pub_conn.publish.assert_not_called()
+
+    def test_get_stream_redis_passes_acl_when_password_set(self):
+        from handler import event_stream as es
+
+        es._stream_client = None
+        client = MagicMock()
+        redis_mod = types.ModuleType('redis')
+        redis_mod.Redis = MagicMock(return_value=client)
+        env = {
+            'REDIS_OML_SERVER': 'redis',
+            'REDIS_OML_PORT': '6379',
+            'REDIS_USERNAME': 'omnileads',
+            'REDIS_PASSWORD': 'secret',
+        }
+        with patch.dict('os.environ', env, clear=False), \
+                patch.dict(sys.modules, {'redis': redis_mod}):
+            got = es.get_stream_redis()
+        self.assertIs(got, client)
+        kwargs = redis_mod.Redis.call_args.kwargs
+        self.assertEqual(kwargs.get('username'), 'omnileads')
+        self.assertEqual(kwargs.get('password'), 'secret')
+        self.assertEqual(kwargs.get('db'), 2)
+        es._stream_client = None
+
+    def test_redis_auth_kwargs_empty_without_password(self):
+        from handler import event_stream as es
+
+        with patch.dict('os.environ', {'REDIS_PASSWORD': ''}, clear=False):
+            self.assertEqual(es._redis_auth_kwargs(), {})
 
 
 if __name__ == '__main__':
