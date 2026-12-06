@@ -48,6 +48,8 @@ REDIS_USERNAME = os.getenv('REDIS_USERNAME', 'omnileads')
 REDIS_PASSWORD = os.getenv('REDIS_PASSWORD', '')
 METRICS_PORT = int(os.getenv('DIALER_METRICS_PORT', '7099'))
 METRICS_ADDR = os.getenv('DIALER_METRICS_ADDR', '0.0.0.0')
+# Intervalo mínimo entre SCAN completos de DB3 para descubrir campañas.
+DISCOVERY_SCAN_SEC = float(os.getenv('DIALER_METRICS_DISCOVERY_SCAN_SEC', '300'))
 
 _CAMP_PACING_RE = re.compile(r'^CAMP:(\d+):PACING$')
 _COUNTER_NAMES = (
@@ -55,6 +57,7 @@ _COUNTER_NAMES = (
     'ANSWERED_PSTN',
     'ANSWERED_AGENT',
     'AMD',
+    'EXIT_AMD_HANGUP',
     'CHANUNAVAIL',
     'CONGESTION',
     'EXIT_ABANDON',
@@ -85,10 +88,13 @@ class DialerPacingCollector(Collector):
 
     def __init__(self, redis_client: redis.Redis):
         self._redis = redis_client
+        self._last_full_scan_ts = 0.0
+        self._scanned_ids: Set[str] = set()
         self.last_scrape_ok = 1.0
         self.last_refresh_ts = 0.0
 
-    def discover_campaign_ids(self) -> List[str]:
+    def _scan_campaign_ids(self) -> Set[str]:
+        """SCAN completo de DB3 (O(keys)); solo se ejecuta cada DISCOVERY_SCAN_SEC."""
         ids: Set[str] = set()
         for key in self._redis.scan_iter(match='CAMP:*:PACING', count=200):
             m = _CAMP_PACING_RE.match(str(key))
@@ -98,14 +104,27 @@ class DialerPacingCollector(Collector):
             parts = str(key).split(':')
             if len(parts) >= 3 and parts[2].isdigit():
                 ids.add(parts[2])
-        # ACTIVE set: camp sin PACING (stall post-restart) sigue visible
-        try:
-            for raw in self._redis.smembers('campaigns:active') or []:
-                cid = str(raw)
-                if cid.isdigit():
-                    ids.add(cid)
-        except Exception:
-            logger.debug('campaigns:active unavailable', exc_info=True)
+        return ids
+
+    def discover_campaign_ids(self) -> List[str]:
+        ids: Set[str] = set()
+        # Barrido completo de DB3 acotado en el tiempo: evita miles de SCAN
+        # por scrape con DBs grandes (CONTACT:*:CAMP:*).
+        now = time.time()
+        if now - self._last_full_scan_ts >= DISCOVERY_SCAN_SEC:
+            # Si Redis falla, propaga: collect() marca scrape_ok=0.
+            self._scanned_ids = self._scan_campaign_ids()
+            self._last_full_scan_ts = now
+        ids.update(self._scanned_ids)
+        # Índices O(1) / O(activos): campañas activas y con OML:CALLS vivo.
+        for set_key in ('campaigns:active', 'OML:CALLS:INDEX'):
+            try:
+                for raw in self._redis.smembers(set_key) or []:
+                    cid = str(raw)
+                    if cid.isdigit():
+                        ids.add(cid)
+            except Exception:
+                logger.debug('%s unavailable', set_key, exc_info=True)
         return sorted(ids, key=int)
 
     def collect_campaign(self, campaign_id: str) -> Dict[str, Any]:

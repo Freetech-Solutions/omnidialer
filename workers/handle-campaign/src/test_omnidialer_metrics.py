@@ -63,6 +63,26 @@ class DialerPacingCollectorTests(unittest.TestCase):
         ids = self.collector.discover_campaign_ids()
         self.assertEqual(ids, ['7', '19', '42'])
 
+    def test_discover_full_scan_is_throttled_and_index_is_used(self):
+        self.redis.set('OML:CALLS:7:DIALER', '2')
+        scans = {'n': 0}
+        real_scan = self.redis.scan_iter
+
+        def counting_scan(match=None, count=None):
+            scans['n'] += 1
+            return real_scan(match=match, count=count)
+
+        self.redis.scan_iter = counting_scan
+        self.collector.discover_campaign_ids()
+        first = scans['n']
+        self.assertGreaterEqual(first, 1)
+        # Campaña nueva solo visible por índice: sin nuevo SCAN.
+        self.redis.sadd('OML:CALLS:INDEX', '55')
+        ids = self.collector.discover_campaign_ids()
+        self.assertEqual(scans['n'], first)
+        self.assertIn('55', ids)
+        self.assertIn('7', ids)
+
     def test_active_without_pacing_emits_pacing_up_zero(self):
         self.redis.sadd('campaigns:active', '19')
         samples = _samples(self.collector)
