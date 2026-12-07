@@ -17,7 +17,21 @@ GEARMAN_JOBS = _gearman_jobs.split('|') if _gearman_jobs else []
 if not GEARMAN_JOBS:
     logger.warning('GEARMAN_JOBS is not configured; no Gearman jobs available.')
 
-TIME_BETWEEN_CALLS = os.getenv('TIME_BETWEEN_CALLS')
+
+def _env_float(name, default):
+    """Float desde env; vacío/ inválido → default (Compose pasa '' si no hay var)."""
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == '':
+        return float(default)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logger.warning('%s=%r inválido; usando %s', name, raw, default)
+        return float(default)
+
+
+# Pausa entre ciclos de process-campaign (s). Nunca None: evita bucles en vacío.
+TIME_BETWEEN_CALLS = _env_float('TIME_BETWEEN_CALLS', 0.5)
 
 CHANNEL_AUDIT_INTERVAL_SEC = int(os.getenv('DIALER_CHANNEL_AUDIT_INTERVAL_SEC', '60'))
 CHANNEL_AUDIT_LOCK_TTL_SEC = int(os.getenv('DIALER_CHANNEL_AUDIT_LOCK_TTL_SEC', '55'))
@@ -122,3 +136,11 @@ REQUIRE_ENDPOINTS = _raw_require_ep in ('1', 'true', 'yes', 'on')
 # Does NOT change OML:CALLS / DECR semantics (still contact/callid).
 _raw_attempt_id = os.getenv('DIALER_ATTEMPT_ID_ENABLED', 'true').strip().lower()
 ATTEMPT_ID_ENABLED = _raw_attempt_id in ('1', 'true', 'yes', 'on')
+
+# Cache TTL (s) de agregaciones SQL + UPDATE campaign.statistics en send_reports
+# (evita N COUNT(*)/GROUP BY + row-lock por segundo; 0 = sin coalescing).
+SEND_REPORTS_AGG_TTL_SEC = _env_float('DIALER_SEND_REPORTS_AGG_TTL_SEC', 2.0)
+# Intervalo mínimo (s) entre chequeos/notificaciones de ALMOST_NO_CONTACTS.
+ALMOST_NO_CONTACTS_INTERVAL_SEC = _env_float(
+    'DIALER_ALMOST_NO_CONTACTS_INTERVAL_SEC', 30.0,
+)

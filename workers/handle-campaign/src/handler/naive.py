@@ -73,6 +73,8 @@ from settings.default import (
     CAPS_REVALIDATE_EVERY,
     REQUIRE_ENDPOINTS,
     ATTEMPT_ID_ENABLED,
+    SEND_REPORTS_AGG_TTL_SEC,
+    ALMOST_NO_CONTACTS_INTERVAL_SEC,
 )
 from handler.dial_attempt import (
     get_attempt_id,
@@ -285,6 +287,7 @@ STATUS_CHANUNAVAIL = 8
 STATUS_INVALID_NUMBER = 9
 STATUS_AMD_MACHINE = 10  # AMD declaró MACHINE (contestador); entidad propia para métricas
 STATUS_SHORTCALL = 11  # contestó y colgó en <5s; entidad propia para métricas
+STATUS_AMD_HANGUP = 18  # cuelgue durante [amd] antes de amd_done; fail contacto, no Contestador
 STATUS_TEMPORARILY_UNAVAILABLE = 13  # SIP 480; con reglas de incidencia
 STATUS_NOT_FOUND = 14  # SIP 404; sin reglas de incidencia
 STATUS_EXIT_ABANDON = 16  # PSTN contestó, cliente abandonó cola sin agente
@@ -302,6 +305,7 @@ NAME_TO_STATUS = {
     "TIMEOUT": STATUS_TIMEOUT,
     "CANCEL": STATUS_TERMINATED,  # llamada cancelada antes de contestar; sin reglas de incidencia
     "AMD": STATUS_AMD_MACHINE,  # contestador detectado; entidad propia en history y métricas
+    "EXIT_AMD_HANGUP": STATUS_AMD_HANGUP,  # hangup mid-AMD; fail contacto, no Contestador
     "EXIT_SHORTCALL": STATUS_SHORTCALL,  # contestó y colgó en <5s; sin reglas de incidencia
     # Fallo al originar (ACD); sin reglas de incidencia (FAIL_NO_RULES_EVENTS).
     "ORIGINATE_FAILED": STATUS_CHANUNAVAIL,
@@ -323,6 +327,7 @@ STATUS_TO_NAME = {
     STATUS_CHANUNAVAIL: "CHANUNAVAIL",
     STATUS_INVALID_NUMBER: "INVALID_NUMBER",
     STATUS_AMD_MACHINE: "AMD",  # AMD Detected / Contestador
+    STATUS_AMD_HANGUP: "EXIT_AMD_HANGUP",
     STATUS_SHORTCALL: "EXIT_SHORTCALL",
     STATUS_TEMPORARILY_UNAVAILABLE: "480_TEMPORARILY_UNAVAILABLE",
     STATUS_NOT_FOUND: "404_NOT_FOUND",
@@ -358,14 +363,14 @@ DISPOSITION_TYPE = 2
 # TODO: incorporate the names of the other fail events
 FAIL_EVENTS = [
     'BUSY', 'NOANSWER', 'CONGESTION', 'TIMEOUT', 'TERMINATED', 'CHANUNAVAIL',
-    'INVALID_NUMBER', 'CANCEL', 'AMD', 'EXIT_SHORTCALL', 'ORIGINATE_FAILED',
+    'INVALID_NUMBER', 'CANCEL', 'AMD', 'EXIT_AMD_HANGUP', 'EXIT_SHORTCALL', 'ORIGINATE_FAILED',
     '480_TEMPORARILY_UNAVAILABLE', '404_NOT_FOUND',
     'EXIT_ABANDON', 'EXIT_TIMEOUT',
 ]
 
 # fail statuses with no incidence rules
 FAIL_NO_RULES_EVENTS = [
-    'CHANUNAVAIL', 'INVALID_NUMBER', 'CANCEL', 'EXIT_SHORTCALL',
+    'CHANUNAVAIL', 'INVALID_NUMBER', 'CANCEL', 'EXIT_SHORTCALL', 'EXIT_AMD_HANGUP',
     'ORIGINATE_FAILED', '404_NOT_FOUND', 'EXIT_ABANDON',
 ]
 
@@ -401,7 +406,7 @@ TECHNICAL_FAIL_STATUSES = frozenset({
 # Contact-level fails that update P_HIT EWMA toward 0.
 FAIL_HIT_STATUSES = frozenset({
     'BUSY', 'NOANSWER', 'TIMEOUT', 'TERMINATED', 'CANCEL', 'AMD',
-    'EXIT_SHORTCALL',
+    'EXIT_AMD_HANGUP', 'EXIT_SHORTCALL',
 })
 ABANDON_STATUSES = frozenset({'EXIT_ABANDON', 'EXIT_TIMEOUT'})
 
@@ -624,7 +629,7 @@ return {
 
 # Dial statuses que liberan reserva OML:CALLS (sin esperar ChannelDestroyed)
 CALLS_DECR_DIAL_STATUSES = (
-    'CANCEL', 'AMD', 'EXIT_SHORTCALL', 'ORIGINATE_FAILED',
+    'CANCEL', 'AMD', 'EXIT_AMD_HANGUP', 'EXIT_SHORTCALL', 'ORIGINATE_FAILED',
     'INVALID_NUMBER', 'CHANUNAVAIL', '480_TEMPORARILY_UNAVAILABLE',
     'NOANSWER', '404_NOT_FOUND', 'EXIT_ABANDON', 'EXIT_TIMEOUT',
     # Early-fail Dial BUSY/CONGESTION/TIMEOUT: ACD may omit ChannelDestroyed.
@@ -655,18 +660,37 @@ CHANNEL_PHASE_RANK = {
     PHASE_ONCALL: 3,
 }
 CALLS_PHASE_TTL_SEC = int(os.getenv('DIALER_CALLS_PHASE_TTL_SEC', str(4 * 3600)))
+# Índice O(1)/O(activos) de campañas con OML:CALLS:*:DIALER (evita KEYS).
+CALLS_CAMPAIGN_INDEX_KEY = 'OML:CALLS:INDEX'
 
 # Reserva atómica: INCR total + check max + HINCR RINGING + SET phase + reserve_ts
-# KEYS: calls, channels, phase_contact, reserve_ts
-# ARGV: max_channels, phase, reserve_ts, reserve_ttl, phase_ttl
-# return {ok(0|1), current_total, reason}
+# + índices PHASE_IDX / RESERVE_IDX / CALLS_INDEX.
+# KEYS: calls, channels, phase_contact, reserve_ts,
+#       phase_idx_camp, phase_idx_contact, reserve_idx, calls_index
+# ARGV: max_channels, phase, reserve_ts, reserve_ttl, phase_ttl, contact_id, camp_id
+# return {ok(0|1), current_total, reason[, live_phase]}
 # reason: ok | phase_exists | max_channels
-# Idempotente: si ya hay phase del contacto, no INCR (evita doble reserva).
+# Idempotente: si ya hay phase del contacto (key sin callid o key con callid
+# post-ANSWER vía PHASE_IDX:{camp}:{contact}), no INCR (evita doble reserva).
 _RESERVE_CHANNEL_LUA = """
 local existing = redis.call('GET', KEYS[3])
 if existing and existing ~= false and existing ~= '' then
   local cur = tonumber(redis.call('GET', KEYS[1])) or 0
-  return {0, cur, 'phase_exists'}
+  return {0, cur, 'phase_exists', existing}
+end
+-- Tras ANSWER, _PHASE_TRANSITION_LUA borra la phase key sin callid y deja
+-- PHASE:{camp}:{contact}:{callid}: sin este chequeo el contacto en cola/ONCALL
+-- se reservaría de nuevo (doble discado). El set por contacto tiene 0..1 miembros.
+local live_members = redis.call('SMEMBERS', KEYS[6])
+for _, m in ipairs(live_members) do
+  local mv = redis.call('GET', m)
+  if mv and mv ~= false and mv ~= '' then
+    local cur = tonumber(redis.call('GET', KEYS[1])) or 0
+    return {0, cur, 'phase_exists', mv}
+  end
+  -- Expirada por TTL: podar índices.
+  redis.call('SREM', KEYS[6], m)
+  redis.call('SREM', KEYS[5], m)
 end
 local current = tonumber(redis.call('INCR', KEYS[1]))
 local maxch = tonumber(ARGV[1]) or 0
@@ -674,9 +698,22 @@ if current > maxch then
   redis.call('DECR', KEYS[1])
   return {0, current - 1, 'max_channels'}
 end
-redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
-redis.call('SET', KEYS[3], ARGV[2], 'EX', tonumber(ARGV[5]) or 14400)
+local phase = ARGV[2]
+local ttl = tonumber(ARGV[5]) or 14400
+local contact_id = ARGV[6]
+local camp_id = ARGV[7]
+redis.call('HINCRBY', KEYS[2], phase, 1)
+redis.call('SET', KEYS[3], phase, 'EX', ttl)
 redis.call('SET', KEYS[4], ARGV[3], 'EX', tonumber(ARGV[4]) or 120)
+redis.call('SADD', KEYS[5], KEYS[3])
+redis.call('SADD', KEYS[6], KEYS[3])
+redis.call('EXPIRE', KEYS[6], ttl)
+if contact_id and contact_id ~= '' then
+  redis.call('ZADD', KEYS[7], tonumber(ARGV[3]) or 0, contact_id)
+end
+if camp_id and camp_id ~= '' then
+  redis.call('SADD', KEYS[8], camp_id)
+end
 return {1, current, 'ok'}
 """
 
@@ -686,7 +723,7 @@ RESERVE_MAX_CHANNELS = 'max_channels'
 RESERVE_ERROR = 'error'
 
 # Transición forward-only de fase (adopción si no hay phase key).
-# KEYS: channels, phase_contact, phase_callid (puede coincidir con contact)
+# KEYS: channels, phase_contact, phase_callid, phase_idx_camp, phase_idx_contact
 # ARGV: target_phase, phase_ttl
 # return {changed(0|1), reason, phase}
 _PHASE_TRANSITION_LUA = """
@@ -715,9 +752,14 @@ if cur_rank >= target_rank then
   -- con DECR dedup ya seteado y hash en 0).
   if redis.call('EXISTS', KEYS[3]) == 1 then
     redis.call('EXPIRE', KEYS[3], ttl)
+    redis.call('SADD', KEYS[4], KEYS[3])
+    redis.call('SADD', KEYS[5], KEYS[3])
+    redis.call('EXPIRE', KEYS[5], ttl)
   end
   if KEYS[2] ~= KEYS[3] then
     redis.call('DEL', KEYS[2])
+    redis.call('SREM', KEYS[4], KEYS[2])
+    redis.call('SREM', KEYS[5], KEYS[2])
   end
   return {0, 'noop', current}
 end
@@ -727,15 +769,22 @@ if bv < 0 then
 end
 redis.call('HINCRBY', KEYS[1], target, 1)
 redis.call('SET', KEYS[3], target, 'EX', ttl)
+redis.call('SADD', KEYS[4], KEYS[3])
+redis.call('SADD', KEYS[5], KEYS[3])
+redis.call('EXPIRE', KEYS[5], ttl)
 if KEYS[2] ~= KEYS[3] then
   redis.call('DEL', KEYS[2])
+  redis.call('SREM', KEYS[4], KEYS[2])
+  redis.call('SREM', KEYS[5], KEYS[2])
 end
 return {1, 'ok', target}
 """
 
-# Finaliza canal: dedup + DECR total (piso 0) + HDECR fase persistida + DEL phase keys.
-# KEYS: calls, channels, phase_contact, phase_callid, dedup
-# ARGV: use_dedup(0|1), dedup_ttl
+# Finaliza canal: dedup + DECR total (piso 0) + HDECR fase persistida + DEL phase keys
+# + limpieza de índices PHASE_IDX / RESERVE_IDX.
+# KEYS: calls, channels, phase_contact, phase_callid, dedup,
+#       phase_idx_camp, phase_idx_contact, reserve_ts, reserve_idx, calls_index
+# ARGV: use_dedup(0|1), dedup_ttl, contact_id, camp_id
 # return {ok(0|1), orphan_or_reason, total, phase}
 _FINALIZE_CHANNEL_LUA = """
 if tonumber(ARGV[1]) == 1 then
@@ -790,9 +839,37 @@ elseif orphan == 1 then
     end
   end
 end
+-- Limpiar phase keys e índices (incluye residuales del contacto).
+local members = redis.call('SMEMBERS', KEYS[7])
+for _, m in ipairs(members) do
+  redis.call('DEL', m)
+  redis.call('SREM', KEYS[6], m)
+end
 redis.call('DEL', KEYS[3])
+redis.call('SREM', KEYS[6], KEYS[3])
 if KEYS[4] ~= KEYS[3] then
   redis.call('DEL', KEYS[4])
+  redis.call('SREM', KEYS[6], KEYS[4])
+end
+redis.call('DEL', KEYS[7])
+redis.call('DEL', KEYS[8])
+local contact_id = ARGV[3]
+if contact_id and contact_id ~= '' then
+  redis.call('ZREM', KEYS[9], contact_id)
+end
+if val == 0 then
+  -- Solo limpiar índices de campaña si no quedan phase keys / reservas vivas
+  -- (contador por debajo de la realidad no debe ocultar llamadas en vuelo).
+  if redis.call('SCARD', KEYS[6]) == 0 then
+    local camp_id = ARGV[4]
+    if camp_id and camp_id ~= '' then
+      redis.call('SREM', KEYS[10], camp_id)
+    end
+    redis.call('DEL', KEYS[6])
+  end
+  if redis.call('ZCARD', KEYS[9]) == 0 then
+    redis.call('DEL', KEYS[9])
+  end
 end
 return {1, tostring(orphan), tostring(val), tostring(phase)}
 """
@@ -940,11 +1017,144 @@ class AverageWorker(DialerWorker):
                                                    min_size=1, max_size=2, open=True)
         return cls.POSTGRES_OML_POOL.connection()
 
+    # Índices críticos de contact_in_campaign. En producción los crea la tarea
+    # Ansible (rol dialer, CONCURRENTLY); esto es red de seguridad para
+    # instalaciones que no pasan por Ansible (Compose, bases restauradas, etc.).
+    # Sólo hace un chequeo barato en pg_index; si falta alguno lanza la
+    # construcción en un hilo aparte (CONCURRENTLY, autocommit, advisory lock
+    # para que una sola réplica construya) y reintenta más tarde si falla.
+    _DIALER_INDEXES_DDL = (
+        ('idx_contact_in_campaign_camp_status',
+         'CREATE INDEX CONCURRENTLY IF NOT EXISTS '
+         'idx_contact_in_campaign_camp_status '
+         'ON public.contact_in_campaign (id_campaign, status)'),
+        ('idx_contact_in_campaign_camp_final_status',
+         'CREATE INDEX CONCURRENTLY IF NOT EXISTS '
+         'idx_contact_in_campaign_camp_final_status '
+         'ON public.contact_in_campaign (id_campaign, final_status)'),
+        ('idx_cic_camp_sched_aborted',
+         'CREATE INDEX CONCURRENTLY IF NOT EXISTS '
+         'idx_cic_camp_sched_aborted '
+         'ON public.contact_in_campaign (id_campaign) '
+         'WHERE schedule_aborted = true'),
+    )
+    _DIALER_INDEXES_ADVISORY_KEY = 726030101
+    _DIALER_INDEXES_RETRY_SEC = 300.0
+    _DIALER_INDEXES_ENSURED = False
+    _DIALER_INDEXES_BUILDING = False
+    _DIALER_INDEXES_NEXT_CHECK = 0.0
+    _DIALER_INDEXES_LOCK = threading.Lock()
+    _ALMOST_NO_CONTACTS_TS = {}
+
+    @classmethod
+    def _dialer_indexes_state(cls):
+        """Devuelve (faltantes, invalidos) respecto de _DIALER_INDEXES_DDL."""
+        with cls.POSTGRES_DIALER_POOL.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT c.relname, i.indisvalid "
+                    "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                    "WHERE i.indrelid = 'public.contact_in_campaign'::regclass"
+                )
+                present = {row[0]: bool(row[1]) for row in cur.fetchall()}
+        wanted = [name for name, _ in cls._DIALER_INDEXES_DDL]
+        missing = [n for n in wanted if n not in present]
+        invalid = [n for n in wanted if n in present and not present[n]]
+        return missing, invalid
+
+    @classmethod
+    def _build_dialer_indexes(cls):
+        """Construye los índices faltantes. True si quedaron todos creados.
+
+        Usa una conexión dedicada en autocommit (CONCURRENTLY no corre dentro
+        de una transacción) y pg_try_advisory_lock para que sólo una réplica
+        construya; si otra ya lo está haciendo devuelve False sin esperar.
+        """
+        import psycopg
+        with psycopg.connect(cls.POSTGRES_DIALER_CONNECTION_STR,
+                             autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT pg_try_advisory_lock(%s)',
+                            (cls._DIALER_INDEXES_ADVISORY_KEY,))
+                if not cur.fetchone()[0]:
+                    logger.info('contact_in_campaign indexes are being built '
+                                'by another worker; skipping')
+                    return False
+                try:
+                    cur.execute(
+                        "SELECT c.relname FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "WHERE i.indrelid = 'public.contact_in_campaign'::regclass "
+                        "AND NOT i.indisvalid"
+                    )
+                    invalid = {row[0] for row in cur.fetchall()}
+                    for name, ddl in cls._DIALER_INDEXES_DDL:
+                        if name in invalid:
+                            # Un CONCURRENTLY fallido deja un índice INVALID que
+                            # IF NOT EXISTS no reemplaza: hay que descartarlo.
+                            logger.warning('Dropping INVALID index %s', name)
+                            cur.execute(
+                                f'DROP INDEX CONCURRENTLY IF EXISTS public.{name}')
+                        cur.execute(ddl)
+                finally:
+                    cur.execute('SELECT pg_advisory_unlock(%s)',
+                                (cls._DIALER_INDEXES_ADVISORY_KEY,))
+        return True
+
+    @classmethod
+    def _build_dialer_indexes_bg(cls):
+        ok = False
+        try:
+            ok = cls._build_dialer_indexes()
+            if ok:
+                logger.info('contact_in_campaign indexes ensured')
+        except Exception:
+            logger.warning(
+                'Could not build contact_in_campaign indexes; will retry later',
+                exc_info=True,
+            )
+        finally:
+            with cls._DIALER_INDEXES_LOCK:
+                cls._DIALER_INDEXES_BUILDING = False
+                if ok:
+                    cls._DIALER_INDEXES_ENSURED = True
+                else:
+                    cls._DIALER_INDEXES_NEXT_CHECK = (
+                        time.monotonic() + cls._DIALER_INDEXES_RETRY_SEC)
+
+    @classmethod
+    def _ensure_dialer_indexes_once(cls):
+        if cls._DIALER_INDEXES_ENSURED:
+            return
+        with cls._DIALER_INDEXES_LOCK:
+            if (cls._DIALER_INDEXES_ENSURED or cls._DIALER_INDEXES_BUILDING
+                    or time.monotonic() < cls._DIALER_INDEXES_NEXT_CHECK):
+                return
+            try:
+                missing, invalid = cls._dialer_indexes_state()
+            except Exception:
+                logger.warning('Could not check contact_in_campaign indexes',
+                               exc_info=True)
+                cls._DIALER_INDEXES_NEXT_CHECK = (
+                    time.monotonic() + cls._DIALER_INDEXES_RETRY_SEC)
+                return
+            if not missing and not invalid:
+                cls._DIALER_INDEXES_ENSURED = True
+                return
+            logger.warning(
+                'contact_in_campaign indexes missing=%s invalid=%s; '
+                'building in background', missing, invalid)
+            cls._DIALER_INDEXES_BUILDING = True
+            threading.Thread(target=cls._build_dialer_indexes_bg,
+                             name='ensure-dialer-indexes',
+                             daemon=True).start()
+
     @classmethod
     def get_dialer_connection(cls):
         if cls.POSTGRES_DIALER_POOL is None:
             cls.POSTGRES_DIALER_POOL = ConnectionPool(cls.POSTGRES_DIALER_CONNECTION_STR,
                                                       min_size=1, max_size=2, open=True)
+        cls._ensure_dialer_indexes_once()
         return cls.POSTGRES_DIALER_POOL.connection()
 
     @classmethod
@@ -1315,7 +1525,23 @@ class AverageWorker(DialerWorker):
                 )
 
     @classmethod
+    def _cycle_interval_sec(cls, id_campaign):
+        """Intervalo mínimo entre ciclos de discado (tick predictivo o TIME_BETWEEN_CALLS)."""
+        dial_mode, _ = cls.resolve_dial_mode(id_campaign)
+        if dial_mode == cls.DIAL_MODE_PREDICTIVE and PREDICTIVE_TICK_MS > 0:
+            return PREDICTIVE_TICK_MS / 1000.0
+        try:
+            return max(float(TIME_BETWEEN_CALLS or 0), 0.1)
+        except (TypeError, ValueError):
+            return 0.5
+
+    @classmethod
     def process_campaign_inside(cls, id_campaign, lock_token=None):
+        # Ventana CAPS persistente entre ciclos del while: si se reiniciara en
+        # cada vuelta, lotes de 1..CAPS contactos nunca alcanzarían el tope y
+        # el bucle discaría sin pausa (bypass de CAPS / PREDICTIVE_TICK_MS).
+        caps_window_start = time.monotonic()
+        caps_calls_counter = 0
         while cls.campaign_is_active(id_campaign):
             cls.connect_redis_dialer()
             if lock_token and not cls._renew_process_campaign_lock(
@@ -1345,8 +1571,7 @@ class AverageWorker(DialerWorker):
                     f'contactos_permitidos={contacts_attempts_number}'
                 )
 
-                initial_time = datetime.datetime.now()
-                caps_calls_counter = 0
+                cycle_start = time.monotonic()
                 dials_in_batch = 0
                 contacts = (
                     cls.take_contacts(contacts_attempts_number, id_campaign)
@@ -1394,13 +1619,37 @@ class AverageWorker(DialerWorker):
                         and PREDICTIVE_TICK_MS > 0
                     ):
                         sleep(PREDICTIVE_TICK_MS / 1000.0)
-                    elif TIME_BETWEEN_CALLS:
-                        sleep(max(float(TIME_BETWEEN_CALLS), 0.1))
+                    else:
+                        sleep(cls._cycle_interval_sec(id_campaign))
                 lost_lease = False
                 abort_batch = False
                 revalidate_every = max(1, int(CAPS_REVALIDATE_EVERY or CAPS or 1))
                 idx = 0
                 contact_handled = True
+                # Guardrail pre-lote: frenar originates de inmediato bajo
+                # backpressure (cola process-event / delta CALLS↔Asterisk).
+                if contacts:
+                    should_abort, abort_reason = cls._caps_batch_should_abort(
+                        id_campaign, campaign_max, dials_done=0,
+                    )
+                    if should_abort:
+                        logger.info(
+                            'Campaign %s: abort CAPS batch pre-lote (%s); '
+                            'reverting %s contacts',
+                            id_campaign, abort_reason, len(contacts),
+                        )
+                        cls._revert_unprocessed_contacts(id_campaign, contacts)
+                        contacts = []
+                        # Sin pausa el while reintentaría take_contacts/revert
+                        # (UPDATE a Postgres) en bucle mientras dure el backpressure.
+                        dial_mode, _ = cls.resolve_dial_mode(id_campaign)
+                        if (
+                            dial_mode == cls.DIAL_MODE_PREDICTIVE
+                            and PREDICTIVE_TICK_MS > 0
+                        ):
+                            sleep(PREDICTIVE_TICK_MS / 1000.0)
+                        else:
+                            sleep(max(float(TIME_BETWEEN_CALLS or 0), 0.5))
                 try:
                     for idx, contact in enumerate(contacts):
                         contact_handled = False
@@ -1410,12 +1659,12 @@ class AverageWorker(DialerWorker):
                             continue
                         while True:
                             # we need to ensure the selected contact is eventually called
-                            current_time = datetime.datetime.now()
-                            current_delta = current_time - initial_time
-                            if current_delta >= timedelta(seconds=1):
+                            current_time = time.monotonic()
+                            current_delta = current_time - caps_window_start
+                            if current_delta >= 1.0:
                                 logger.debug(f"Campaign {id_campaign}: CAPS init")
                                 caps_calls_counter = 0
-                                initial_time = current_time
+                                caps_window_start = current_time
                                 # Cada ventana CAPS: renovar latch + chequear headroom
                                 should_abort, abort_reason = cls._caps_batch_should_abort(
                                     id_campaign, campaign_max, dials_done=dials_in_batch,
@@ -1496,7 +1745,24 @@ class AverageWorker(DialerWorker):
                                             abort_batch = True
                                         break
 
-                                    cls.attempt_contact(contact, id_campaign)
+                                    try:
+                                        cls.attempt_contact(contact, id_campaign)
+                                    except Exception:
+                                        # process-contact nunca se encoló: liberar
+                                        # cupo + phase key (si no, OML:CALLS +1 y
+                                        # RESERVE_PHASE_EXISTS en el reintento).
+                                        # El finally revierte el contacto a CREATED.
+                                        cls._decrement_calls_once(
+                                            id_campaign, contact[0], None,
+                                            context='attempt_contact_rollback',
+                                            use_dedup=True,
+                                        )
+                                        logger.error(
+                                            'Campaign %s: attempt_contact failed '
+                                            'for contact %s; reservation rolled back',
+                                            id_campaign, contact[0], exc_info=True,
+                                        )
+                                        raise
                                     contact_handled = True
                                     caps_calls_counter += 1
                                     dials_in_batch += 1
@@ -1511,7 +1777,7 @@ class AverageWorker(DialerWorker):
                                     break
                                 else:
                                     logger.debug(f"Campaign {id_campaign}: CAPS sleep")
-                                    remaining = (timedelta(seconds=1) - current_delta).total_seconds()
+                                    remaining = max(1.0 - current_delta, 0.0)
                                     if lock_token and not cls._renew_process_campaign_lock(
                                             id_campaign, lock_token):
                                         logger.warning(
@@ -1533,27 +1799,63 @@ class AverageWorker(DialerWorker):
                             )
                 if lost_lease:
                     break
+                if contacts:
+                    # Pacing de ciclo aunque el lote fuera chico (<= CAPS):
+                    # sin esto el while reintenta de inmediato (originates
+                    # sin freno ante fallas rápidas, carga PG/Redis).
+                    pace_left = (
+                        cls._cycle_interval_sec(id_campaign)
+                        - (time.monotonic() - cycle_start)
+                    )
+                    if pace_left > 0:
+                        sleep(pace_left)
             else:
                 # schedule process-campaign for the next time the campaign is allowed to run
-                next_allowed_date = cls.get_next_allowed_date(id_campaign, extra_info)
-                message = json.dumps({
-                    'datetime_start': next_allowed_date.strftime('%d/%m/%y %H:%M:%S'),
-                    'type': 'process-campaign',
-                    'id_campaign': str(id_campaign),
-                })
-                cls.GM_CLIENT.submit_job('schedule-agenda', message)
+                cls._schedule_next_process_campaign(id_campaign, extra_info)
                 return None
+
+    @classmethod
+    def _schedule_next_process_campaign(cls, id_campaign, extra_info, background=False):
+        """
+        Agenda process-campaign para la próxima franja permitida.
+        Retorna True si se encoló, False si la campaña no tiene días habilitados.
+        """
+        next_allowed_date = cls.get_next_allowed_date(id_campaign, extra_info)
+        if next_allowed_date is None:
+            logger.error(
+                'Campaign %s: no weekday enabled; cannot schedule '
+                'next process-campaign', id_campaign,
+            )
+            return False
+        message = json.dumps({
+            'datetime_start': next_allowed_date.strftime('%d/%m/%y %H:%M:%S'),
+            'type': 'process-campaign',
+            'id_campaign': str(id_campaign),
+        })
+        if background:
+            cls.GM_CLIENT.submit_job('schedule-agenda', message, background=True)
+        else:
+            cls.GM_CLIENT.submit_job('schedule-agenda', message)
+        return True
 
     @classmethod
     def get_next_day_of_week_allowed(
             cls, permission_days_campaign, day_of_week, current_date, hour_start):
-        # get next day of the week allowed in the campaign
-        # search for an allowed day
+        """
+        Próximo día habilitado (siempre posterior a hoy) a hour_start.
+
+        permission_days_campaign y day_of_week usan el mismo orden de Postgres
+        EXTRACT(DOW): 0=domingo .. 6=sábado (ver WEEK_DAYS).
+        Retorna None si la campaña no tiene ningún día habilitado.
+        """
+        if not any(permission_days_campaign):
+            return None
         dow = (day_of_week + 1) % 7
         while not permission_days_campaign[dow]:
             dow = (dow + 1) % 7
-        # construct the datetime
-        days_until_next_day_allowed = (dow - day_of_week) % 7
+        # Si el único día habilitado es hoy, la próxima ocurrencia es en 7 días
+        # (0 días agendaría en el pasado y dispararía un loop de reagendado).
+        days_until_next_day_allowed = ((dow - day_of_week) % 7) or 7
         date = current_date + timedelta(days_until_next_day_allowed)
         return datetime.datetime.combine(date, hour_start)
 
@@ -1561,9 +1863,11 @@ class AverageWorker(DialerWorker):
     def get_next_allowed_date(cls, id_campaign, extra_info):
         (day_of_week_allowed, day_of_week, hour_match, current_date, hour,
          minute, campaign_info) = extra_info
-        (hour_start, __, monday, tuesday, wednesday, thursday, friday, saturday,
-         sunday) = campaign_info
-        permission_days_campaign = campaign_info[2:]
+        # Orden sunday..saturday (igual que EXTRACT(DOW) y WEEK_DAYS).
+        (hour_start, __, sunday, monday, tuesday, wednesday, thursday, friday,
+         saturday) = campaign_info
+        permission_days_campaign = (
+            sunday, monday, tuesday, wednesday, thursday, friday, saturday)
         # if the day of the week is not allowed get the next day of week allowed with hour_start
         if not day_of_week_allowed:
             return cls.get_next_day_of_week_allowed(
@@ -1611,12 +1915,9 @@ class AverageWorker(DialerWorker):
 
     @classmethod
     def is_allowed_to_call(cls, id_campaign):
-        # check if opening hours are ok
-        # TODO: a possible optimization here could be pause the campaign and place a scheduled task
-        # to resume it later at the following allowed opening hour
-        with cls.get_dialer_connection() as conn_dialer:
-            cursor_dialer = conn_dialer.cursor()
-            return cls.opening_hours_match(cursor_dialer, id_campaign)
+        # Usa get_opening_hours cacheado: 0 queries SQL en cache hit (evita 3
+        # queries por ciclo y por cada contacto en process_contact).
+        return cls.opening_hours_match(None, id_campaign)
 
     @classmethod
     def get_campaign_data(cls, id_campaign, cursor_oml, contact_strategy):
@@ -1951,6 +2252,10 @@ class AverageWorker(DialerWorker):
                             'calls': 0,
                         }))
 
+        try:
+            cls.get_opening_hours.cache_clear()
+        except AttributeError:
+            pass
         cls.update_percentages_priority_campaigns()
 
         response = f'Campaign {id_campaign} with strategy {contact_strategy} created!!!'
@@ -1999,14 +2304,14 @@ class AverageWorker(DialerWorker):
         prefix = f'OML:CALLS:PHASE:{id_campaign}:'
         ids = set()
         try:
-            for key in cls.REDIS_DIALER_CONNECTION.scan_iter(
-                    match=prefix + '*', count=100):
-                rest = key[len(prefix):]
+            for key, _phase in cls._live_phase_keys(id_campaign):
+                key_s = cls._decode_redis_str(key) or ''
+                rest = key_s[len(prefix):] if key_s.startswith(prefix) else ''
                 if not rest:
                     continue
                 ids.add(rest.split(':', 1)[0])
         except Exception as e:
-            logger.debug('Phase key scan failed camp %s: %s', id_campaign, e)
+            logger.debug('Phase key index read failed camp %s: %s', id_campaign, e)
         return ids
 
     @classmethod
@@ -2127,7 +2432,61 @@ class AverageWorker(DialerWorker):
             )
 
     @classmethod
+    @timed_lru_cache(seconds=CAMPAIGN_CACHE_TTL_SEC, maxsize=128)
+    def get_opening_hours(cls, id_campaign):
+        """
+        Lee de campaign (start_date, end_date, hour_start, hour_ends,
+        sunday..saturday) con TTL corto; invalidado en edit/create/delete.
+        """
+        if int(id_campaign or 0) == 0:
+            return None
+        with cls.get_dialer_connection() as conn_dialer:
+            cur = conn_dialer.cursor()
+            cur.execute(
+                'SELECT start_date, end_date, '
+                'hour_start,hour_ends,'
+                'sunday,monday,tuesday,wednesday,thursday,friday,saturday '
+                'FROM ONLY campaign WHERE id = %s;',
+                (id_campaign,),
+            )
+            return cur.fetchone()
+
+    @classmethod
     def opening_hours_match(cls, cursor, id_campaign):
+        row = cls.get_opening_hours(id_campaign)
+        if row is None:
+            if cursor is None:
+                with cls.get_dialer_connection() as conn_dialer:
+                    return cls._opening_hours_match_sql(
+                        conn_dialer.cursor(), id_campaign,
+                    )
+            return cls._opening_hours_match_sql(cursor, id_campaign)
+
+        now = datetime.datetime.now()
+        current_date = now.date()
+        current_time = now.time()
+        # Python weekday(): 0=lunes..6=domingo -> Postgres EXTRACT(DOW): 0=domingo..6=sábado.
+        day_of_week_int = (now.weekday() + 1) % 7
+        campaign_info = row[2:]  # (hour_start, hour_ends, sunday..saturday)
+        hour_start, hour_ends = campaign_info[0], campaign_info[1]
+        permission_days = campaign_info[2:]
+        day_of_week_allowed = bool(permission_days[day_of_week_int])
+        hour_match = (id_campaign,) if (hour_start <= current_time <= hour_ends) else None
+        if not day_of_week_allowed:
+            logger.debug(f'Campaign {id_campaign}: day week not allowed to call')
+        elif not hour_match:
+            logger.debug(f'Campaign {id_campaign}: in the current time is not allowed to call')
+        result = day_of_week_allowed and hour_match
+        extra_info = None
+        if not result:
+            extra_info = (
+                day_of_week_allowed, day_of_week_int, hour_match,
+                current_date, now.hour, now.minute, campaign_info,
+            )
+        return result, extra_info
+
+    @classmethod
+    def _opening_hours_match_sql(cls, cursor, id_campaign):
         cursor.execute('SELECT EXTRACT(DOW FROM CURRENT_DATE) AS day_of_week;')
         day_of_week_int = int(cursor.fetchone()[0])
         day_of_week = WEEK_DAYS[day_of_week_int]
@@ -2149,7 +2508,7 @@ class AverageWorker(DialerWorker):
             hour = int(hour)
             minute = int(minute)
             cursor.execute('SELECT hour_start,hour_ends,'
-                           'monday,tuesday,wednesday,thursday,friday,saturday,sunday'
+                           'sunday,monday,tuesday,wednesday,thursday,friday,saturday'
                            ' FROM campaign where id = %s;', (id_campaign,))
             campaign_info = cursor.fetchone()
             cursor.execute('SELECT CURRENT_DATE;')
@@ -2173,14 +2532,25 @@ class AverageWorker(DialerWorker):
         """True si no quedan contactos CREATED/SELECTED ni agendas abortadas (fuente: Postgres)."""
         with cls.get_dialer_connection() as conn_dialer:
             cursor = conn_dialer.cursor()
+            # Dos SELECT 1 ... LIMIT 1 separados para que Postgres use directo
+            # idx_contact_in_campaign_camp_status y el índice parcial
+            # idx_cic_camp_sched_aborted (corta en la 1ª fila en vez de COUNT(*)
+            # con OR que escanea la campaña entera).
             cursor.execute(
-                """SELECT COUNT(*) FROM ONLY contact_in_campaign
-                WHERE id_campaign = %s
-                AND (status = %s OR status = %s OR schedule_aborted = true);""",
+                """SELECT 1 FROM ONLY contact_in_campaign
+                WHERE id_campaign = %s AND status IN (%s, %s)
+                LIMIT 1;""",
                 (id_campaign, STATUS_CREATED, STATUS_SELECTED_CALL),
             )
-            row = cursor.fetchone()
-            return int((row[0] if row else 0) or 0) == 0
+            if cursor.fetchone() is not None:
+                return False
+            cursor.execute(
+                """SELECT 1 FROM ONLY contact_in_campaign
+                WHERE id_campaign = %s AND schedule_aborted = true
+                LIMIT 1;""",
+                (id_campaign,),
+            )
+            return cursor.fetchone() is None
 
     @classmethod
     def no_active_incidence_rules(cls, id_campaign):
@@ -2188,12 +2558,12 @@ class AverageWorker(DialerWorker):
         with cls.get_dialer_connection() as conn_dialer:
             cursor = conn_dialer.cursor()
             cursor.execute(
-                """SELECT COUNT(*) FROM ONLY contact_in_campaign
-                WHERE id_campaign = %s AND final_status = %s;""",
+                """SELECT 1 FROM ONLY contact_in_campaign
+                WHERE id_campaign = %s AND final_status = %s
+                LIMIT 1;""",
                 (id_campaign, PENDING_ATTEMPTS),
             )
-            row = cursor.fetchone()
-            return int((row[0] if row else 0) or 0) == 0
+            return cursor.fetchone() is None
 
     @classmethod
     def _campaign_has_live_calls(cls, id_campaign):
@@ -2270,21 +2640,31 @@ class AverageWorker(DialerWorker):
         with cls.get_dialer_connection() as conn_dialer:
             cursor_dialer = conn_dialer.cursor()
             status = cls.get_campaign_status(id_campaign, cursor_dialer)
-            # notify to OML if the campaign is outdated and pause the campaign
-            cursor_dialer.execute(
-                """SELECT id
-                FROM ONLY campaign
-                WHERE end_date >= now()::date
-                AND start_date <= now()::date
-                AND id = %s;""", (id_campaign,))
-            campaign_in_range = cursor_dialer.fetchone()
-            if not campaign_in_range:
-                logger.debug(f'Campaign {id_campaign}: campaign expired')
-                cls.set_campaign_status(id_campaign, PAUSED, sync_omnileads=True)
-                cls.connect_redis_oml()
-                cls._notify_dialer_event(json.dumps({'type': 'EXPIRATION',
-                                'camp_id': id_campaign}))
-                return False
+            # Rango de fechas desde cache (revalida contra SQL si aparenta
+            # vencida para no pausar por un valor cacheado justo tras edición).
+            oh_row = cls.get_opening_hours(id_campaign)
+            today = datetime.date.today()
+            in_range = (
+                oh_row is not None
+                and oh_row[0] is not None
+                and oh_row[1] is not None
+                and oh_row[0] <= today <= oh_row[1]
+            )
+            if not in_range:
+                cursor_dialer.execute(
+                    """SELECT id
+                    FROM ONLY campaign
+                    WHERE end_date >= now()::date
+                    AND start_date <= now()::date
+                    AND id = %s;""", (id_campaign,))
+                campaign_in_range = cursor_dialer.fetchone()
+                if not campaign_in_range:
+                    logger.debug(f'Campaign {id_campaign}: campaign expired')
+                    cls.set_campaign_status(id_campaign, PAUSED, sync_omnileads=True)
+                    cls.connect_redis_oml()
+                    cls._notify_dialer_event(json.dumps({'type': 'EXPIRATION',
+                                    'camp_id': id_campaign}))
+                    return False
 
             # notify to OML if there are no more contacts for call and pause
             # the campaign
@@ -2312,26 +2692,35 @@ class AverageWorker(DialerWorker):
 
             # notify to OML if there are less than
             # PERCENTAGE_PENDING_CALL_THRESHOLD%
-            # of contacts pending for call
-            # TODO: not sure about the frequency of this notification
-            cursor_dialer.execute(
-                """SELECT status, count(*) * 100.0 / (
-                    SELECT count(*) FROM contact_in_campaign
-                    WHERE id_campaign = %s
+            # of contacts pending for call (throttled: evita 2 COUNT(*) y spam
+            # de XADD en cada tick).
+            now_mono = time.monotonic()
+            almost_interval = max(float(ALMOST_NO_CONTACTS_INTERVAL_SEC or 0), 0.0)
+            last_almost = cls._ALMOST_NO_CONTACTS_TS.get(id_campaign)
+            if almost_interval <= 0 or last_almost is None or (
+                now_mono - last_almost >= almost_interval
+            ):
+                cls._ALMOST_NO_CONTACTS_TS[id_campaign] = now_mono
+                cursor_dialer.execute(
+                    """SELECT
+                        COUNT(*) FILTER (WHERE status = %s),
+                        COUNT(*)
+                    FROM ONLY contact_in_campaign
+                    WHERE id_campaign = %s;""",
+                    (STATUS_ANSWERED_AGENT, id_campaign),
                 )
-                FROM ONLY contact_in_campaign
-                WHERE status = %s AND id_campaign = %s
-                GROUP BY status;""",
-                (id_campaign, STATUS_ANSWERED_AGENT, id_campaign)
-            )
-            percentage_called = cursor_dialer.fetchone()
-            percentage_called = percentage_called[1] if percentage_called is not None else 0
-            percentage_pending_call = 100 - percentage_called
-            if percentage_pending_call <= PERCENTAGE_PENDING_CALL_THRESHOLD:
-                logger.debug(f'Campaign {id_campaign}: less than '
-                             f'{PERCENTAGE_PENDING_CALL_THRESHOLD}% contacts pending for call')
-                cls.connect_redis_oml()
-                cls._notify_dialer_event(json.dumps({
+                answered_cnt, total_cnt = cursor_dialer.fetchone() or (0, 0)
+                percentage_called = (
+                    (answered_cnt * 100.0 / total_cnt) if total_cnt else 0
+                )
+                percentage_pending_call = 100 - percentage_called
+                if percentage_pending_call <= PERCENTAGE_PENDING_CALL_THRESHOLD:
+                    logger.debug(
+                        f'Campaign {id_campaign}: less than '
+                        f'{PERCENTAGE_PENDING_CALL_THRESHOLD}% contacts pending for call'
+                    )
+                    cls.connect_redis_oml()
+                    cls._notify_dialer_event(json.dumps({
                         'type': 'ALMOST_NO_CONTACTS',
                         'camp_id': id_campaign,
                     }))
@@ -2966,19 +3355,158 @@ class AverageWorker(DialerWorker):
         return cls._phase_contact_key(id_campaign, contact_id)
 
     @classmethod
+    def _phase_idx_camp_key(cls, id_campaign):
+        return f'OML:CALLS:PHASE_IDX:{id_campaign}'
+
+    @classmethod
+    def _phase_idx_contact_key(cls, id_campaign, contact_id):
+        return f'OML:CALLS:PHASE_IDX:{id_campaign}:{contact_id}'
+
+    @classmethod
+    def _reserve_idx_key(cls, id_campaign):
+        return f'OML:CALLS:RESERVE_IDX:{id_campaign}'
+
+    @classmethod
+    def _reserve_ts_key(cls, id_campaign, contact_id):
+        return f'OML:CALLS:RESERVE_TS:{id_campaign}:{contact_id}'
+
+    @classmethod
+    def _index_phase_key(cls, id_campaign, contact_id, phase_key, ttl=None):
+        """Registra phase_key en PHASE_IDX (tests / seed manual)."""
+        if int(id_campaign or 0) == 0 or not phase_key:
+            return
+        ttl = int(ttl if ttl is not None else CALLS_PHASE_TTL_SEC)
+        cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
+        r.sadd(cls._phase_idx_camp_key(id_campaign), phase_key)
+        if contact_id not in (None, ''):
+            idx_c = cls._phase_idx_contact_key(id_campaign, contact_id)
+            r.sadd(idx_c, phase_key)
+            r.expire(idx_c, ttl)
+
+    @classmethod
+    def _index_reserve_ts(cls, id_campaign, contact_id, ts=None, ttl=None):
+        """Registra RESERVE_TS + RESERVE_IDX (tests / seed manual)."""
+        if int(id_campaign or 0) == 0 or contact_id in (None, ''):
+            return
+        ts = int(ts if ts is not None else time.time())
+        ttl = int(ttl if ttl is not None else max(RESERVE_GRACE_SEC * 4, 120))
+        cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
+        r.set(cls._reserve_ts_key(id_campaign, contact_id), str(ts), ex=ttl)
+        r.zadd(cls._reserve_idx_key(id_campaign), {str(contact_id): ts})
+
+    @classmethod
+    def _unindex_phase_key(cls, id_campaign, contact_id, phase_key):
+        """Quita phase_key de PHASE_IDX (camp + contacto)."""
+        if int(id_campaign or 0) == 0 or not phase_key:
+            return
+        cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
+        r.srem(cls._phase_idx_camp_key(id_campaign), phase_key)
+        if contact_id not in (None, ''):
+            r.srem(cls._phase_idx_contact_key(id_campaign, contact_id), phase_key)
+
+    @classmethod
+    def _live_phase_keys(cls, id_campaign):
+        """
+        Phase keys vivas vía PHASE_IDX (O(canales activos)).
+        Poda perezosamente miembros cuyo key ya expiró.
+        Retorna lista de (phase_key_str, phase_val_str).
+        """
+        if int(id_campaign or 0) == 0:
+            return []
+        cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
+        idx_key = cls._phase_idx_camp_key(id_campaign)
+        try:
+            members = r.smembers(idx_key) or set()
+        except Exception:
+            logger.debug(
+                'PHASE_IDX smembers failed camp %s', id_campaign, exc_info=True,
+            )
+            return []
+        if not members:
+            return []
+        member_list = [cls._decode_redis_str(m) for m in members]
+        member_list = [m for m in member_list if m]
+        if not member_list:
+            return []
+        try:
+            values = r.mget(member_list)
+        except Exception:
+            logger.debug(
+                'PHASE_IDX mget failed camp %s', id_campaign, exc_info=True,
+            )
+            return []
+        live = []
+        stale = []
+        for key, raw in zip(member_list, values):
+            phase_val = cls._decode_redis_str(raw)
+            if phase_val:
+                live.append((key, phase_val))
+            else:
+                stale.append(key)
+        if stale:
+            try:
+                r.srem(idx_key, *stale)
+            except Exception:
+                logger.debug(
+                    'PHASE_IDX prune failed camp %s', id_campaign, exc_info=True,
+                )
+        return live
+
+    @classmethod
     def _clear_campaign_channel_phases(cls, id_campaign):
-        """Borra hash de fases y phase keys de una campaña."""
+        """Borra hash de fases, phase keys e índices de una campaña."""
         if int(id_campaign or 0) == 0:
             return
         cls.connect_redis_dialer()
-        cls.REDIS_DIALER_CONNECTION.delete(cls._channels_hash_key(id_campaign))
-        pattern = f'OML:CALLS:PHASE:{id_campaign}:*'
+        r = cls.REDIS_DIALER_CONNECTION
+        r.delete(cls._channels_hash_key(id_campaign))
+        idx_key = cls._phase_idx_camp_key(id_campaign)
+        prefix = f'OML:CALLS:PHASE:{id_campaign}:'
         try:
-            for key in cls.REDIS_DIALER_CONNECTION.scan_iter(match=pattern, count=100):
-                cls.REDIS_DIALER_CONNECTION.delete(key)
+            members = list(r.smembers(idx_key) or set())
+            contact_ids = set()
+            pipe = r.pipeline()
+            for raw in members:
+                key = cls._decode_redis_str(raw)
+                if not key:
+                    continue
+                pipe.delete(key)
+                rest = key[len(prefix):] if key.startswith(prefix) else ''
+                if rest:
+                    contact_ids.add(rest.split(':', 1)[0])
+            for cid in contact_ids:
+                pipe.delete(cls._phase_idx_contact_key(id_campaign, cid))
+            pipe.delete(idx_key)
+            pipe.execute()
         except Exception as e:
             logger.debug(
                 'Phase key cleanup failed camp %s: %s', id_campaign, e,
+            )
+
+    @classmethod
+    def _clear_campaign_reserve_index(cls, id_campaign):
+        """Borra RESERVE_TS individuales + RESERVE_IDX de la campaña."""
+        if int(id_campaign or 0) == 0:
+            return
+        cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
+        idx_key = cls._reserve_idx_key(id_campaign)
+        try:
+            contact_ids = r.zrange(idx_key, 0, -1) or []
+            pipe = r.pipeline()
+            for raw in contact_ids:
+                cid = cls._decode_redis_str(raw)
+                if cid:
+                    pipe.delete(cls._reserve_ts_key(id_campaign, cid))
+            pipe.delete(idx_key)
+            pipe.execute()
+        except Exception:
+            logger.debug(
+                'RESERVE_IDX cleanup failed camp %s', id_campaign, exc_info=True,
             )
 
     @classmethod
@@ -2999,36 +3527,31 @@ class AverageWorker(DialerWorker):
         if target == 0:
             cls._clear_campaign_channel_phases(id_campaign)
             cls._init_campaign_channel_phases(id_campaign)
+            cls._clear_campaign_reserve_index(id_campaign)
             try:
-                for key in r.scan_iter(
-                    match=f'OML:CALLS:RESERVE_TS:{id_campaign}:*', count=200,
-                ):
-                    r.delete(key)
+                r.srem(CALLS_CAMPAIGN_INDEX_KEY, str(id_campaign))
             except Exception:
-                logger.debug(
-                    'RESERVE_TS cleanup failed camp %s', id_campaign, exc_info=True,
-                )
+                pass
             return
 
-        phase_pattern = f'OML:CALLS:PHASE:{id_campaign}:*'
         prefix = f'OML:CALLS:PHASE:{id_campaign}:'
         try:
-            keys = list(r.scan_iter(match=phase_pattern, count=200))
+            live = cls._live_phase_keys(id_campaign)
         except Exception:
             logger.debug(
-                'Phase scan failed camp %s', id_campaign, exc_info=True,
+                'Phase index read failed camp %s', id_campaign, exc_info=True,
             )
             return
+        keys = [k for k, _ in live]
         if len(keys) <= target:
             return
 
         now = int(time.time())
         recent_grace = min(RESERVE_GRACE_SEC, 8)
-        # (age_sec, key) — age alto / sin TS primero; solo RINGING elegibles.
+        # (age_sec, key, contact_id) — age alto / sin TS primero; solo RINGING.
         purge_candidates = []
         protected = 0
-        for key in keys:
-            phase_val = cls._decode_redis_str(r.get(key)) or ''
+        for key, phase_val in live:
             if phase_val in (PHASE_WAITING_AGENT, PHASE_ONCALL):
                 protected += 1
                 continue
@@ -3041,7 +3564,7 @@ class AverageWorker(DialerWorker):
             contact_id = rest.split(':', 1)[0] if rest else ''
             age = None
             if contact_id:
-                rts = r.get(f'OML:CALLS:RESERVE_TS:{id_campaign}:{contact_id}')
+                rts = r.get(cls._reserve_ts_key(id_campaign, contact_id))
                 if rts is not None:
                     try:
                         age = now - int(rts)
@@ -3052,7 +3575,7 @@ class AverageWorker(DialerWorker):
                 continue
             # Sin TS o TS viejo: candidato. age None → más viejo que cualquier TS.
             purge_candidates.append(
-                (10**12 if age is None else age, key),
+                (10**12 if age is None else age, key, contact_id),
             )
 
         excess = len(keys) - target
@@ -3068,8 +3591,9 @@ class AverageWorker(DialerWorker):
         purge_candidates.sort(key=lambda item: item[0], reverse=True)
         to_delete = purge_candidates[:excess]
         deleted = 0
-        for _age, key in to_delete:
+        for _age, key, contact_id in to_delete:
             r.delete(key)
+            cls._unindex_phase_key(id_campaign, contact_id, key)
             deleted += 1
         if deleted:
             logger.warning(
@@ -3180,15 +3704,21 @@ class AverageWorker(DialerWorker):
         key_calls = f'OML:CALLS:{id_campaign}:DIALER'
         channels_key = cls._channels_hash_key(id_campaign)
         phase_key = cls._phase_contact_key(id_campaign, contact_id)
-        reserve_ts_key = f'OML:CALLS:RESERVE_TS:{id_campaign}:{contact_id}'
+        reserve_ts_key = cls._reserve_ts_key(id_campaign, contact_id)
+        phase_idx_camp = cls._phase_idx_camp_key(id_campaign)
+        phase_idx_contact = cls._phase_idx_contact_key(id_campaign, contact_id)
+        reserve_idx = cls._reserve_idx_key(id_campaign)
         campaign_max = cls.get_campaign_max_available_channels(id_campaign)
         reserve_ttl = max(RESERVE_GRACE_SEC * 4, 120)
         try:
             result = cls.REDIS_DIALER_CONNECTION.eval(
-                _RESERVE_CHANNEL_LUA, 4,
+                _RESERVE_CHANNEL_LUA, 8,
                 key_calls, channels_key, phase_key, reserve_ts_key,
+                phase_idx_camp, phase_idx_contact, reserve_idx,
+                CALLS_CAMPAIGN_INDEX_KEY,
                 int(campaign_max), PHASE_RINGING,
                 str(int(time.time())), reserve_ttl, CALLS_PHASE_TTL_SEC,
+                str(contact_id), str(id_campaign),
             )
         except Exception:
             logger.exception(
@@ -3204,7 +3734,12 @@ class AverageWorker(DialerWorker):
         if not ok:
             cls._publish_calls_count(id_campaign)
             if reason == RESERVE_PHASE_EXISTS:
-                existing_phase = cls.REDIS_DIALER_CONNECTION.get(phase_key)
+                # La fase viva puede estar bajo la key con callid (post-ANSWER):
+                # el Lua la devuelve en result[3].
+                existing_phase = (
+                    cls._decode_redis_str(result[3])
+                    if result and len(result) > 3 else None
+                )
                 logger.debug(
                     'Campaign %s: reserve skipped, contact %s already in phase %s '
                     '(calls=%s)',
@@ -3259,10 +3794,13 @@ class AverageWorker(DialerWorker):
         channels_key = cls._channels_hash_key(id_campaign)
         phase_contact = cls._phase_contact_key(id_campaign, contact_id)
         phase_callid = cls._phase_callid_key(id_campaign, contact_id, callid)
+        phase_idx_camp = cls._phase_idx_camp_key(id_campaign)
+        phase_idx_contact = cls._phase_idx_contact_key(id_campaign, contact_id)
         try:
             result = cls.REDIS_DIALER_CONNECTION.eval(
-                _PHASE_TRANSITION_LUA, 3,
+                _PHASE_TRANSITION_LUA, 5,
                 channels_key, phase_contact, phase_callid,
+                phase_idx_camp, phase_idx_contact,
                 target_phase, CALLS_PHASE_TTL_SEC,
             )
         except Exception:
@@ -3611,11 +4149,18 @@ class AverageWorker(DialerWorker):
         channels_key = cls._channels_hash_key(id_campaign)
         phase_contact = cls._phase_contact_key(id_campaign, contact_id)
         phase_callid = cls._phase_callid_key(id_campaign, contact_id, callid)
+        phase_idx_camp = cls._phase_idx_camp_key(id_campaign)
+        phase_idx_contact = cls._phase_idx_contact_key(id_campaign, contact_id)
+        reserve_ts_key = cls._reserve_ts_key(id_campaign, contact_id)
+        reserve_idx = cls._reserve_idx_key(id_campaign)
         try:
             result = cls.REDIS_DIALER_CONNECTION.eval(
-                _FINALIZE_CHANNEL_LUA, 5,
+                _FINALIZE_CHANNEL_LUA, 10,
                 key_calls, channels_key, phase_contact, phase_callid, dedup_key,
+                phase_idx_camp, phase_idx_contact, reserve_ts_key, reserve_idx,
+                CALLS_CAMPAIGN_INDEX_KEY,
                 1 if use_dedup else 0, CALLS_DECR_DEDUP_TTL_SEC,
+                str(contact_id), str(id_campaign),
             )
         except Exception as e:
             logger.error(
@@ -3646,13 +4191,6 @@ class AverageWorker(DialerWorker):
                 'callid=%s ctx=%s',
                 id_campaign, contact_id, callid, context,
             )
-        try:
-            total_after = int(result[2]) if len(result) > 2 else None
-        except (TypeError, ValueError):
-            total_after = None
-        if total_after is not None and total_after == 0:
-            # posiblemente reset desde negativo ya cubierto en Lua
-            pass
         # Marker contacto (TTL corto): cruza Dial terminal con callid ↔
         # ChannelDestroyed sin callid (o callid distinto del mismo hangup).
         # Reserve borra el marker al reintentar el contacto.
@@ -3664,24 +4202,27 @@ class AverageWorker(DialerWorker):
                 )
             except Exception:
                 pass
-        try:
-            cls.REDIS_DIALER_CONNECTION.delete(
-                f'OML:CALLS:RESERVE_TS:{id_campaign}:{contact_id}',
-            )
-        except Exception:
-            pass
-        # Defensa: barrer residuales del contacto (race transition-noop SET
-        # tras DEL de finalize, o phase_callid distinto al pasado).
+        # Defensa O(1): residuales del contacto vía PHASE_IDX:{camp}:{contact}
+        # (Lua ya limpia el set; re-leer por si un race re-SETeó una phase key).
         residual = 0
         try:
-            contact_key = cls._phase_contact_key(id_campaign, contact_id)
-            if cls.REDIS_DIALER_CONNECTION.delete(contact_key):
+            r = cls.REDIS_DIALER_CONNECTION
+            members = list(r.smembers(phase_idx_contact) or set())
+            for raw in members:
+                key = cls._decode_redis_str(raw)
+                if not key:
+                    continue
+                if r.delete(key):
+                    residual += 1
+                r.srem(phase_idx_camp, key)
+            r.delete(phase_idx_contact)
+            # phase_contact / phase_callid por si no estaban en el set.
+            if r.delete(phase_contact):
                 residual += 1
-            for key in cls.REDIS_DIALER_CONNECTION.scan_iter(
-                    match=f'OML:CALLS:PHASE:{id_campaign}:{contact_id}:*',
-                    count=20):
-                cls.REDIS_DIALER_CONNECTION.delete(key)
+                r.srem(phase_idx_camp, phase_contact)
+            if phase_callid != phase_contact and r.delete(phase_callid):
                 residual += 1
+                r.srem(phase_idx_camp, phase_callid)
         except Exception:
             logger.debug(
                 'Phase residual sweep failed camp=%s contact=%s',
@@ -3733,7 +4274,14 @@ class AverageWorker(DialerWorker):
             )
             cls.REDIS_DIALER_CONNECTION.set(key_calls, 0)
             cls._clear_campaign_channel_phases(id_campaign)
+            cls._clear_campaign_reserve_index(id_campaign)
             cls._init_campaign_channel_phases(id_campaign)
+            try:
+                cls.REDIS_DIALER_CONNECTION.srem(
+                    CALLS_CAMPAIGN_INDEX_KEY, str(id_campaign),
+                )
+            except Exception:
+                pass
             cls._publish_calls_count(id_campaign)
         return True
 
@@ -3745,27 +4293,29 @@ class AverageWorker(DialerWorker):
         """
         grace_sec = grace_sec if grace_sec is not None else min(RESERVE_GRACE_SEC, 8)
         cls.connect_redis_dialer()
-        pattern = f'OML:CALLS:RESERVE_TS:{id_campaign}:*'
-        prefix = f'OML:CALLS:RESERVE_TS:{id_campaign}:'
+        r = cls.REDIS_DIALER_CONNECTION
+        idx_key = cls._reserve_idx_key(id_campaign)
         now = int(time.time())
+        min_score = now - grace_sec
         count = 0
         try:
-            for key in cls.REDIS_DIALER_CONNECTION.scan_iter(match=pattern, count=100):
-                key_s = cls._decode_redis_str(key) or ''
-                contact_id = key_s[len(prefix):] if key_s.startswith(prefix) else ''
-                ts_raw = cls.REDIS_DIALER_CONNECTION.get(key)
-                if ts_raw is None:
+            # Poda entradas fuera de la ventana larga de RESERVE_TS.
+            r.zremrangebyscore(idx_key, '-inf', now - max(RESERVE_GRACE_SEC * 4, 120))
+            recent = r.zrangebyscore(idx_key, min_score, '+inf') or []
+            if not recent:
+                return 0
+            contact_ids = [cls._decode_redis_str(c) for c in recent]
+            contact_ids = [c for c in contact_ids if c]
+            if not contact_ids:
+                return 0
+            phase_keys = [
+                cls._phase_contact_key(id_campaign, cid) for cid in contact_ids
+            ]
+            phases = r.mget(phase_keys)
+            for cid, ph in zip(contact_ids, phases):
+                phase_val = cls._decode_redis_str(ph)
+                if phase_val is not None and phase_val != PHASE_RINGING:
                     continue
-                try:
-                    if now - int(ts_raw) >= grace_sec:
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                if contact_id:
-                    phase_key = cls._phase_contact_key(id_campaign, contact_id)
-                    ph = cls.REDIS_DIALER_CONNECTION.get(phase_key)
-                    if ph is not None and cls._decode_redis_str(ph) != PHASE_RINGING:
-                        continue
                 count += 1
         except Exception as e:
             logger.debug('Reserve grace count failed camp %s: %s', id_campaign, e)
@@ -3776,18 +4326,13 @@ class AverageWorker(DialerWorker):
         """True si hay reserva INCR reciente (evita corrección agresiva en audit)."""
         grace = grace_sec if grace_sec is not None else RESERVE_GRACE_SEC
         cls.connect_redis_dialer()
-        pattern = f'OML:CALLS:RESERVE_TS:{id_campaign}:*'
+        r = cls.REDIS_DIALER_CONNECTION
+        idx_key = cls._reserve_idx_key(id_campaign)
         now = int(time.time())
         try:
-            for key in cls.REDIS_DIALER_CONNECTION.scan_iter(match=pattern, count=50):
-                ts_raw = cls.REDIS_DIALER_CONNECTION.get(key)
-                if ts_raw is None:
-                    continue
-                try:
-                    if now - int(ts_raw) < grace:
-                        return True
-                except (TypeError, ValueError):
-                    continue
+            r.zremrangebyscore(idx_key, '-inf', now - grace)
+            recent = r.zrangebyscore(idx_key, now - grace, '+inf', start=0, num=1)
+            return bool(recent)
         except Exception as e:
             logger.debug('Reserve grace check failed camp %s: %s', id_campaign, e)
         return False
@@ -5086,6 +5631,30 @@ class AverageWorker(DialerWorker):
     def process_contact(cls, worker, job):
         data = cls.decode_payload(job.data)
         id_campaign = data['id_campaign']
+        id_contact = data['contact'][0]
+        try:
+            return cls._process_contact_body(data)
+        except Exception:
+            # Falla antes de la discada (DB, estado de campaña, horario...):
+            # la reserva hecha en process_campaign_inside no debe quedar fugada.
+            # Dedup: no-op si una rama interna ya liberó el cupo. No se toca el
+            # status del contacto (p. ej. blacklist ya lo finalizó); sin phase
+            # key, el recycle de SELECTED_CALL lo recupera.
+            try:
+                cls._decrement_calls_once(
+                    id_campaign, id_contact, None,
+                    context='process_contact_error', use_dedup=True,
+                )
+            except Exception:
+                logger.exception(
+                    'Campaign %s: reservation release failed for contact %s',
+                    id_campaign, id_contact,
+                )
+            raise
+
+    @classmethod
+    def _process_contact_body(cls, data):
+        id_campaign = data['id_campaign']
         contact = data['contact']
         id_contact = contact[0]
         phone_number = contact[2]
@@ -5389,7 +5958,9 @@ class AverageWorker(DialerWorker):
                 )
                 cls.REDIS_DIALER_CONNECTION.hset(
                     f'CONTACT:{contact_id}:CAMP:{id_campaign}', 'STATUS', PENDING_ATTEMPTS)
-                cls.GM_CLIENT.submit_job('schedule-agenda', message)
+                cls.GM_CLIENT.submit_job(
+                    'schedule-agenda', message, background=True,
+                )
                 return True
             else:
                 cursor_dialer.execute('UPDATE contact_in_campaign SET final_status = %s'
@@ -5540,7 +6111,7 @@ class AverageWorker(DialerWorker):
             return b'Event was processed'
 
         # Intermedios: no actualizar estado ni enviar send-reports
-        if dialstatus in ('', 'RINGING') or dialstatus is None:
+        if dialstatus in ('', 'RINGING', 'PROGRESS', 'PROCEEDING') or dialstatus is None:
             logger.debug(
                 "process_event [%s]: Dial intermedio (dialstatus=%r), "
                 "sin actualizar estado ni send-reports",
@@ -5693,26 +6264,36 @@ class AverageWorker(DialerWorker):
                 callid, id_campaign, contact_id, phone_number,
                 dialstatus, fail_status,
             )
-            cls.handle_fail_event(ari_event_data, id_campaign, contact_id, phone_number)
-            if fail_status in ABANDON_STATUSES:
-                cls.update_campaign_hit(id_campaign, hit=False, abandon=True)
-            elif fail_status in TECHNICAL_FAIL_STATUSES:
-                cls.update_campaign_hit(id_campaign, hit=False, tech=True)
-            elif fail_status in FAIL_HIT_STATUSES:
-                cls.update_campaign_hit(id_campaign, hit=False, abandon=False)
-            # Solo liberar cupo por pierna PSTN (no por Dial CANCEL/etc. de agente)
-            if (
+            # DECR garantizado aunque handle_fail_event / reglas fallen
+            # (ACD puede omitir ChannelDestroyed tras Dial terminal).
+            should_decr = (
                 dialstatus in CALLS_DECR_DIAL_STATUSES
                 and call_type == 'to_pstn'
                 and int(id_campaign or 0) != 0
-            ):
-                cls._decrement_calls_once(
-                    id_campaign, contact_id, callid, context=f'Dial {dialstatus}',
+            )
+            try:
+                cls.handle_fail_event(
+                    ari_event_data, id_campaign, contact_id, phone_number,
                 )
-                logger.debug(
-                    "process_event [%s]: Dial %s to_pstn, decrement | campaign=%s",
-                    callid, dialstatus, id_campaign,
-                )
+                if fail_status in ABANDON_STATUSES:
+                    cls.update_campaign_hit(id_campaign, hit=False, abandon=True)
+                elif fail_status in TECHNICAL_FAIL_STATUSES:
+                    cls.update_campaign_hit(id_campaign, hit=False, tech=True)
+                elif fail_status in FAIL_HIT_STATUSES:
+                    cls.update_campaign_hit(
+                        id_campaign, hit=False, abandon=False,
+                    )
+            finally:
+                if should_decr:
+                    cls._decrement_calls_once(
+                        id_campaign, contact_id, callid,
+                        context=f'Dial {dialstatus}',
+                    )
+                    logger.debug(
+                        "process_event [%s]: Dial %s to_pstn, decrement | "
+                        "campaign=%s",
+                        callid, dialstatus, id_campaign,
+                    )
         else:
             logger.debug(
                 "process_event [%s]: Dial no answer ni fail (ignorado) | "
@@ -5899,9 +6480,11 @@ class AverageWorker(DialerWorker):
             cls.get_campaign_max_available_channels.cache_clear()
             cls.get_incidence_rule.cache_clear()
             cls.get_incidence_rule_disposition.cache_clear()
+            cls.get_opening_hours.cache_clear()
             cls.get_prefix.cache_clear()
         except AttributeError:
             pass
+        cls._ALMOST_NO_CONTACTS_TS.pop(id_campaign, None)
         return b'Campaign was deleted'
 
     @classmethod
@@ -5982,13 +6565,24 @@ class AverageWorker(DialerWorker):
         and send only the modified keys"""
         snapshot = stats if stats is not None else cls.REDIS_DIALER_CONNECTION.hgetall(
             f'CAMP:{id_campaign}:COUNTER')
-        for key, value in snapshot.items():
-            cls.REDIS_DIALER_CONNECTION.hset(f'CAMP:{id_campaign}:COUNTER_PREV', key, value)
+        if not snapshot:
+            return
+        prev_key = f'CAMP:{id_campaign}:COUNTER_PREV'
+        if len(snapshot) == 1:
+            key, value = next(iter(snapshot.items()))
+            cls.REDIS_DIALER_CONNECTION.hset(prev_key, key, value)
+        else:
+            cls.REDIS_DIALER_CONNECTION.hset(prev_key, mapping=snapshot)
+
+    @classmethod
+    def _report_agg_lock_key(cls, id_campaign):
+        return f'OML:REPORT_AGG_LOCK:{id_campaign}'
 
     @classmethod
     @job_handler_decorator
     def send_reports(cls, worker, job):
         cls.connect_redis_dialer()
+        r = cls.REDIS_DIALER_CONNECTION
         ari_event_data = cls.decode_payload(job.data)
         id_campaign, contact_id, phone_number = cls.get_contact_data(ari_event_data)
 
@@ -5996,72 +6590,83 @@ class AverageWorker(DialerWorker):
         if int(id_campaign) == 0:
             return b'Success: System campaign reports skipped'
 
-        previous_stats = cls.REDIS_DIALER_CONNECTION.hgetall(f'CAMP:{id_campaign}:COUNTER_PREV') \
-            or {}
-        with cls.get_dialer_connection() as conn_dialer:
-            cursor_dialer = conn_dialer.cursor()
-            cursor_dialer.execute(
-                """SELECT COUNT(*) FROM ONLY contact_in_campaign WHERE id_campaign = %s
-                and (status = %s or status = %s);""",
-                (id_campaign, STATUS_CREATED, STATUS_SELECTED_CALL))
-            pending_for_call = cursor_dialer.fetchone()[0]
-            cursor_dialer.execute("""SELECT final_status, COUNT(*) FROM ONLY contact_in_campaign
-            WHERE id_campaign = %s and final_status <> %s GROUP BY final_status;""",
-                                  (id_campaign, INITIAL))
+        counter_key = f'CAMP:{id_campaign}:COUNTER'
+        previous_stats = r.hgetall(f'CAMP:{id_campaign}:COUNTER_PREV') or {}
 
-            final_statuses = {
-                PENDING_ATTEMPTS: 0,
-                FINALIZED_NOCONTACT: 0,
-                FINALIZED_SUCCESS: 0
-            }
-            for final_status_label, final_status_value in cursor_dialer.fetchall():
-                final_statuses[final_status_label] = final_status_value
+        # Coalescing de agregaciones SQL + UPDATE campaign.statistics: a alto CPS
+        # evita N COUNT(*)/GROUP BY y row-locks por segundo sobre la misma fila.
+        # Si la campaña no tiene pendientes en Redis, se recalcula sin esperar
+        # para no atrasar el snapshot final.
+        agg_ttl = float(SEND_REPORTS_AGG_TTL_SEC or 0)
+        do_sql_agg = True
+        if agg_ttl > 0:
+            ttl_ms = max(int(agg_ttl * 1000), 1)
+            acquired = bool(r.set(
+                cls._report_agg_lock_key(id_campaign), '1', nx=True, px=ttl_ms,
+            ))
+            if not acquired:
+                prev_pending = previous_stats.get(
+                    'PENDING_INITIAL_CONTACT_ATTEMPTS',
+                )
+                do_sql_agg = prev_pending in (None, '0', 0)
 
-            cls.REDIS_DIALER_CONNECTION.hset(
-                f'CAMP:{id_campaign}:COUNTER',
-                FINAL_STATUS_TO_NAME[PENDING_ATTEMPTS],
-                final_statuses[PENDING_ATTEMPTS]
-            )
-            cls.REDIS_DIALER_CONNECTION.hset(
-                f'CAMP:{id_campaign}:COUNTER',
-                FINAL_STATUS_TO_NAME[FINALIZED_NOCONTACT],
-                final_statuses[FINALIZED_NOCONTACT]
-            )
-            cls.REDIS_DIALER_CONNECTION.hset(
-                f'CAMP:{id_campaign}:COUNTER',
-                FINAL_STATUS_TO_NAME[FINALIZED_SUCCESS],
-                final_statuses[FINALIZED_SUCCESS]
-            )
-            cls.REDIS_DIALER_CONNECTION.hset(
-                f'CAMP:{id_campaign}:COUNTER',
-                'PENDING_INITIAL_CONTACT_ATTEMPTS',  # pending to be contacted for the first time
-                pending_for_call
-            )
-            stats = cls.REDIS_DIALER_CONNECTION.hgetall(f'CAMP:{id_campaign}:COUNTER')
-            logger.debug(f'Report for campaign {id_campaign}: {stats}')
-            cls.connect_redis_oml()
-            cls._notify_dialer_event(json.dumps({
-                    'type': 'EVENT',
-                    'camp_id': id_campaign,
-                    'data': ari_event_data
-                }))
-            stats_message = {
+        if do_sql_agg:
+            with cls.get_dialer_connection() as conn_dialer:
+                cursor_dialer = conn_dialer.cursor()
+                cursor_dialer.execute(
+                    """SELECT COUNT(*) FROM ONLY contact_in_campaign
+                    WHERE id_campaign = %s AND status IN (%s, %s);""",
+                    (id_campaign, STATUS_CREATED, STATUS_SELECTED_CALL),
+                )
+                pending_for_call = cursor_dialer.fetchone()[0]
+                cursor_dialer.execute(
+                    """SELECT final_status, COUNT(*) FROM ONLY contact_in_campaign
+                    WHERE id_campaign = %s AND final_status <> %s
+                    GROUP BY final_status;""",
+                    (id_campaign, INITIAL),
+                )
+                final_statuses = {
+                    PENDING_ATTEMPTS: 0,
+                    FINALIZED_NOCONTACT: 0,
+                    FINALIZED_SUCCESS: 0,
+                }
+                for final_status_label, final_status_value in cursor_dialer.fetchall():
+                    final_statuses[final_status_label] = final_status_value
+
+                r.hset(counter_key, mapping={
+                    FINAL_STATUS_TO_NAME[PENDING_ATTEMPTS]:
+                        final_statuses[PENDING_ATTEMPTS],
+                    FINAL_STATUS_TO_NAME[FINALIZED_NOCONTACT]:
+                        final_statuses[FINALIZED_NOCONTACT],
+                    FINAL_STATUS_TO_NAME[FINALIZED_SUCCESS]:
+                        final_statuses[FINALIZED_SUCCESS],
+                    'PENDING_INITIAL_CONTACT_ATTEMPTS': pending_for_call,
+                })
+                stats = r.hgetall(counter_key)
+                cursor_dialer.execute(
+                    'UPDATE campaign SET statistics = %s WHERE id = %s;',
+                    (json.dumps(stats), id_campaign),
+                )
+        else:
+            stats = r.hgetall(counter_key)
+
+        logger.debug(f'Report for campaign {id_campaign}: {stats}')
+        cls.connect_redis_oml()
+        cls._notify_dialer_event(json.dumps({
+            'type': 'EVENT',
+            'camp_id': id_campaign,
+            'data': ari_event_data,
+        }))
+        changed_stats = dict(set(stats.items()) - set(previous_stats.items()))
+        if changed_stats or not previous_stats:
+            changed_stats.update({
                 'type': 'STATS',
                 'camp_id': id_campaign,
-            }
-            # for Redis PUBSUB
-            changed_stats = dict(set(stats.items()) - set(previous_stats.items()))
-            changed_stats.update(stats_message)
-            changed_stats.update({'admin': AdminRender.render_stats_inner(
-                id_campaign, stats)})
-            changed_stats_json = json.dumps(changed_stats)
-            cls._notify_dialer_event(changed_stats_json)
+                'admin': AdminRender.render_stats_inner(id_campaign, stats),
+            })
+            cls._notify_dialer_event(json.dumps(changed_stats))
             cls.update_prev_stats(id_campaign, stats=stats)
-            # for Postgres in Omnidialer
-            stats_json = json.dumps(stats)
-            cursor_dialer.execute(
-                'UPDATE campaign SET statistics = %s WHERE id = %s;', (stats_json, id_campaign))
-            return b'Success!'
+        return b'Success!'
 
     @classmethod
     def handle_disposition_option(cls, data):
@@ -6158,16 +6763,38 @@ class AverageWorker(DialerWorker):
                 )
                 return
 
-            redis_keys = cls.REDIS_DIALER_CONNECTION.keys('OML:CALLS:*:DIALER') or []
-
             camps_to_check = set(asterisk_counts.keys())
             camps_to_check.update(asterisk_ringing.keys())
-            for key in redis_keys:
-                try:
-                    key_s = cls._decode_redis_str(key)
-                    camps_to_check.add(int(key_s.split(':')[2]))
-                except (IndexError, ValueError, TypeError):
-                    continue
+            # Índice O(1) de campañas con OML:CALLS (evita KEYS sobre DB3).
+            try:
+                for raw in (cls.REDIS_DIALER_CONNECTION.smembers(
+                        CALLS_CAMPAIGN_INDEX_KEY) or set()):
+                    try:
+                        camps_to_check.add(int(cls._decode_redis_str(raw)))
+                    except (TypeError, ValueError):
+                        continue
+            except Exception:
+                logger.debug('OML:CALLS:INDEX read failed', exc_info=True)
+            try:
+                for raw in (cls.REDIS_DIALER_CONNECTION.smembers(
+                        cls.ACTIVE_CAMPAIGNS_SET) or set()):
+                    try:
+                        camps_to_check.add(int(cls._decode_redis_str(raw)))
+                    except (TypeError, ValueError):
+                        continue
+            except Exception:
+                logger.debug('campaigns:active read failed', exc_info=True)
+            try:
+                with cls.get_dialer_connection() as conn:
+                    cur = conn.cursor()
+                    cur.execute('SELECT id FROM ONLY campaign;')
+                    for (cid,) in cur.fetchall() or []:
+                        try:
+                            camps_to_check.add(int(cid))
+                        except (TypeError, ValueError):
+                            continue
+            except Exception:
+                logger.debug('campaign id list for audit failed', exc_info=True)
 
             corrections = 0
             for camp_id in camps_to_check:
@@ -6187,10 +6814,7 @@ class AverageWorker(DialerWorker):
                     # el match temprano nunca pasaba por _align_phases.
                     if observed == 0 and campaign_active:
                         try:
-                            _ph = list(cls.REDIS_DIALER_CONNECTION.scan_iter(
-                                match=f'OML:CALLS:PHASE:{camp_id}:*',
-                                count=50,
-                            ))
+                            _ph = cls._live_phase_keys(camp_id)
                         except Exception:
                             _ph = []
                         if _ph:
@@ -6213,6 +6837,13 @@ class AverageWorker(DialerWorker):
                             observed, n, cluster_complete,
                         )
                         cls.REDIS_DIALER_CONNECTION.set(key, observed)
+                        if observed > 0:
+                            try:
+                                cls.REDIS_DIALER_CONNECTION.sadd(
+                                    CALLS_CAMPAIGN_INDEX_KEY, str(camp_id),
+                                )
+                            except Exception:
+                                pass
                         cls._publish_calls_count(camp_id)
                         corrections += 1
                         redis_count = observed
@@ -6279,6 +6910,17 @@ class AverageWorker(DialerWorker):
                                 safe_down_target, n,
                             )
                             cls.REDIS_DIALER_CONNECTION.set(key, safe_down_target)
+                            try:
+                                if safe_down_target > 0:
+                                    cls.REDIS_DIALER_CONNECTION.sadd(
+                                        CALLS_CAMPAIGN_INDEX_KEY, str(camp_id),
+                                    )
+                                else:
+                                    cls.REDIS_DIALER_CONNECTION.srem(
+                                        CALLS_CAMPAIGN_INDEX_KEY, str(camp_id),
+                                    )
+                            except Exception:
+                                pass
                             cls._publish_calls_count(camp_id)
                             corrections += 1
                             redis_count = safe_down_target
@@ -7019,6 +7661,31 @@ class SchedulerWorker(AverageWorker):
                     id_campaign, status_campaign, id_contact,
                 )
                 return 'Skipped: campaign not active'
+
+        # Franja horaria/día permitidos (igual que process_contact). Reintentos de
+        # incidencia (now + retry_later) pueden caer fuera de horario. Se valida
+        # ANTES de reservar canal para no fugar cupo OML:CALLS.
+        allowed_to_call, extra_info = cls.is_allowed_to_call(id_campaign)
+        if not allowed_to_call:
+            logger.info(
+                'Campaign %s: schedule_contact skipped (outside allowed hours) '
+                'contact=%s; requeued for next allowed window',
+                id_campaign, id_contact,
+            )
+            if not id_contact:
+                return 'Skipped: not allowed to call (hours)'
+            # CREATED: process-campaign lo retoma al abrir la franja.
+            cls._mark_contact_status_created(id_campaign, id_contact)
+            try:
+                cls._schedule_next_process_campaign(
+                    id_campaign, extra_info, background=True,
+                )
+            except Exception:
+                logger.warning(
+                    'Campaign %s: could not schedule process-campaign for next '
+                    'allowed window', id_campaign, exc_info=True,
+                )
+            return 'Skipped: not allowed to call (hours)'
 
         reserve_reason = cls._reserve_dialer_channel(id_campaign, id_contact)
         if reserve_reason != RESERVE_OK:
