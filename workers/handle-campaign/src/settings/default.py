@@ -17,7 +17,21 @@ GEARMAN_JOBS = _gearman_jobs.split('|') if _gearman_jobs else []
 if not GEARMAN_JOBS:
     logger.warning('GEARMAN_JOBS is not configured; no Gearman jobs available.')
 
-TIME_BETWEEN_CALLS = os.getenv('TIME_BETWEEN_CALLS')
+
+def _env_float(name, default):
+    """Float desde env; vacío/ inválido → default (Compose pasa '' si no hay var)."""
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == '':
+        return float(default)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logger.warning('%s=%r inválido; usando %s', name, raw, default)
+        return float(default)
+
+
+# Pausa entre ciclos de process-campaign (s). Nunca None: evita bucles en vacío.
+TIME_BETWEEN_CALLS = _env_float('TIME_BETWEEN_CALLS', 0.5)
 
 CHANNEL_AUDIT_INTERVAL_SEC = int(os.getenv('DIALER_CHANNEL_AUDIT_INTERVAL_SEC', '60'))
 CHANNEL_AUDIT_LOCK_TTL_SEC = int(os.getenv('DIALER_CHANNEL_AUDIT_LOCK_TTL_SEC', '55'))
@@ -41,6 +55,19 @@ MAX_ABANDON_RATE = float(os.getenv('DIALER_MAX_ABANDON_RATE', '0.03'))
 WARM_UP_SAMPLE_SIZE = int(os.getenv('DIALER_WARM_UP_SAMPLE_SIZE', '50'))
 # Target cadence for predictive evaluation ticks (milliseconds)
 PREDICTIVE_TICK_MS = int(os.getenv('DIALER_PREDICTIVE_TICK_MS', '1000'))
+# Short TTL for CAMPAIGN-AGENTS member list (Redis) / SQL membership dict (legacy)
+AGENT_QUEUE_CACHE_TTL_SEC = int(os.getenv('DIALER_AGENT_QUEUE_CACHE_TTL_SEC', '5'))
+# Membership from Redis (CAMPAIGN-AGENTS + campaigns:active); false = SQL (default)
+_raw_membership_redis = os.getenv(
+    'DIALER_AGENT_MEMBERSHIP_FROM_REDIS', 'false',
+).strip().lower()
+AGENT_MEMBERSHIP_FROM_REDIS = _raw_membership_redis in ('1', 'true', 'yes', 'on')
+# Short TTL for campaigns:active SET (Redis membership path); keep low for multi-camp
+ACTIVE_CAMPAIGNS_CACHE_TTL_SEC = int(
+    os.getenv('DIALER_ACTIVE_CAMPAIGNS_CACHE_TTL_SEC', '1'),
+)
+# TTL for campaign config SQL (max_channels, boost, predictive_model flag)
+CAMPAIGN_CACHE_TTL_SEC = int(os.getenv('DIALER_CAMPAIGN_CACHE_TTL_SEC', '15'))
 # Floor for P_hit used by pacing helpers (anti-división / anti-explosión)
 HIT_RATE_FLOOR = float(os.getenv('DIALER_HIT_RATE_FLOOR', '0.05'))
 # EWMA alpha for DROP_RATE_EWMA (symmetric: toward 1 on abandon, 0 on hit).
@@ -65,7 +92,7 @@ MAX_DIAL_RATIO = int(os.getenv('DIALER_MAX_DIAL_RATIO', '5'))
 PACING_SNAPSHOT_TTL_SEC = int(os.getenv('DIALER_PACING_SNAPSHOT_TTL_SEC', '30'))
 # Kill-switch legacy tick count (fallback if STREAK_SEC unset; ticks≈s @ 1s tick)
 THROTTLE_STREAK_K = int(os.getenv('DIALER_THROTTLE_STREAK_K', '5'))
-# Wall-clock seconds with D >= D_max before latching progressive R=1
+# Wall-clock seconds with D >= D_max before latching progressive (campaign boost)
 THROTTLE_STREAK_SEC = int(os.getenv(
     'DIALER_THROTTLE_STREAK_SEC',
     os.getenv('DIALER_THROTTLE_STREAK_K', '5'),
@@ -109,3 +136,11 @@ REQUIRE_ENDPOINTS = _raw_require_ep in ('1', 'true', 'yes', 'on')
 # Does NOT change OML:CALLS / DECR semantics (still contact/callid).
 _raw_attempt_id = os.getenv('DIALER_ATTEMPT_ID_ENABLED', 'true').strip().lower()
 ATTEMPT_ID_ENABLED = _raw_attempt_id in ('1', 'true', 'yes', 'on')
+
+# Cache TTL (s) de agregaciones SQL + UPDATE campaign.statistics en send_reports
+# (evita N COUNT(*)/GROUP BY + row-lock por segundo; 0 = sin coalescing).
+SEND_REPORTS_AGG_TTL_SEC = _env_float('DIALER_SEND_REPORTS_AGG_TTL_SEC', 2.0)
+# Intervalo mínimo (s) entre chequeos/notificaciones de ALMOST_NO_CONTACTS.
+ALMOST_NO_CONTACTS_INTERVAL_SEC = _env_float(
+    'DIALER_ALMOST_NO_CONTACTS_INTERVAL_SEC', 30.0,
+)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import threading
 import time
 from typing import Dict, Optional, Tuple
 
@@ -20,7 +21,11 @@ from settings.default import (
 
 logger = logging.getLogger(__name__)
 
-_STATUS_CACHE: Dict[str, object] = {'ts': 0.0, 'queued': None}
+_STATUS_CACHE: Dict[str, object] = {'ts': 0.0, 'queued': None, 'probed': False}
+_STATUS_STALE_MIN_SEC = 5.0
+_POLLER_LOCK = threading.Lock()
+_POLLER_STOP = threading.Event()
+_POLLER_THREAD: Optional[threading.Thread] = None
 GLOBAL_CAPS_KEY_PREFIX = 'OML:DIALER:GLOBAL_CAPS:'
 
 
@@ -39,32 +44,22 @@ def _gearman_host_port() -> Optional[Tuple[str, int]]:
     return raw, 4730
 
 
-def fetch_process_event_queued(force: bool = False) -> Optional[int]:
+def _probe_process_event_queued_once() -> Optional[int]:
     """
-    Lee queued de process-event vía admin protocol Gearman (`status\\n`).
-    Cache corto para no abrir socket en cada originate.
-    None = no se pudo medir (fail-open).
+    Ejecuta un sondeo TCP `status\\n` contra Gearman y actualiza `_STATUS_CACHE`
+    (incluyendo caché negativa ante OSError o cuando `process-event` no aparece
+    en `status`).
     """
-    ttl = max(0.1, float(GUARDRAIL_GEARMAN_STATUS_TTL_SEC or 1.0))
-    now = time.time()
-    if (
-        not force
-        and _STATUS_CACHE.get('queued') is not None
-        and (now - float(_STATUS_CACHE.get('ts') or 0.0)) < ttl
-    ):
-        try:
-            return int(_STATUS_CACHE['queued'])  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            pass
-
     endpoint = _gearman_host_port()
     if not endpoint:
+        _STATUS_CACHE.update(ts=time.monotonic(), queued=None, probed=True)
         return None
     host, port = endpoint
     try:
         with socket.create_connection((host, port), timeout=1.5) as sock:
             sock.sendall(b'status\n')
             chunks = []
+            total = 0
             sock.settimeout(1.5)
             while True:
                 try:
@@ -74,14 +69,16 @@ def fetch_process_event_queued(force: bool = False) -> Optional[int]:
                 if not data:
                     break
                 chunks.append(data)
-                if b'.\n' in data or len(b''.join(chunks)) > 65536:
+                total += len(data)
+                if b'.\n' in data or total > 65536:
                     break
             raw = b''.join(chunks).decode('utf-8', errors='replace')
     except OSError as exc:
         logger.debug('origin_guardrails: gearman status failed host=%s: %s', host, exc)
+        _STATUS_CACHE.update(ts=time.monotonic(), queued=None, probed=True)
         return None
 
-    queued = None
+    queued: Optional[int] = None
     for line in raw.splitlines():
         if not line.strip() or '\t' not in line:
             continue
@@ -96,9 +93,79 @@ def fetch_process_event_queued(force: bool = False) -> Optional[int]:
             queued = None
         break
 
-    _STATUS_CACHE['ts'] = now
-    _STATUS_CACHE['queued'] = queued
+    _STATUS_CACHE.update(ts=time.monotonic(), queued=queued, probed=True)
     return queued
+
+
+def _status_poller_loop() -> None:
+    while not _POLLER_STOP.is_set():
+        try:
+            _probe_process_event_queued_once()
+        except Exception:
+            logger.debug('origin_guardrails: status poller error', exc_info=True)
+        ttl = max(0.1, float(GUARDRAIL_GEARMAN_STATUS_TTL_SEC or 1.0))
+        _POLLER_STOP.wait(ttl)
+
+
+def _ensure_poller_started() -> None:
+    global _POLLER_THREAD
+    if _POLLER_STOP.is_set():
+        return
+    if _POLLER_THREAD is not None and _POLLER_THREAD.is_alive():
+        return
+    with _POLLER_LOCK:
+        if _POLLER_STOP.is_set():
+            return
+        if _POLLER_THREAD is not None and _POLLER_THREAD.is_alive():
+            return
+        _POLLER_THREAD = threading.Thread(
+            target=_status_poller_loop,
+            name='OriginGuardrailStatusPoller',
+            daemon=True,
+        )
+        _POLLER_THREAD.start()
+
+
+def stop_status_poller(timeout: float = 1.0) -> None:
+    """Detiene el hilo daemon de sondeo de Gearman (útil en tests/shutdown)."""
+    global _POLLER_THREAD
+    _POLLER_STOP.set()
+    thread = _POLLER_THREAD
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
+        thread.join(timeout=timeout)
+    _POLLER_THREAD = None
+
+
+def fetch_process_event_queued(force: bool = False) -> Optional[int]:
+    """
+    Lee queued de process-event vía admin protocol Gearman (`status\\n`).
+    Con `force=False`, nunca abre sockets TCP en el hilo llamador: delega el
+    sondeo periódico a `OriginGuardrailStatusPoller` y lee la última muestra
+    en memoria (incluyendo caché negativa cuando `queued is None` u `OSError`).
+    None = no se pudo medir (fail-open).
+    """
+    if force:
+        return _probe_process_event_queued_once()
+
+    ttl = max(0.1, float(GUARDRAIL_GEARMAN_STATUS_TTL_SEC or 1.0))
+    _ensure_poller_started()
+    if not _STATUS_CACHE.get('probed'):
+        return None
+    age = time.monotonic() - float(_STATUS_CACHE.get('ts') or 0.0)
+    stale_limit = max(_STATUS_STALE_MIN_SEC, 5.0 * ttl)
+    if age > stale_limit:
+        return None
+    cached = _STATUS_CACHE.get('queued')
+    if cached is None:
+        return None
+    try:
+        return int(cached)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def try_consume_global_caps(redis_conn) -> Tuple[bool, str]:

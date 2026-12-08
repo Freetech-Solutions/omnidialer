@@ -36,6 +36,10 @@ class PredictiveConstantsTests(unittest.TestCase):
         self.assertEqual(dialer_settings.MAX_ABANDON_RATE, 0.03)
         self.assertEqual(dialer_settings.WARM_UP_SAMPLE_SIZE, 50)
         self.assertEqual(dialer_settings.PREDICTIVE_TICK_MS, 1000)
+        self.assertEqual(dialer_settings.AGENT_QUEUE_CACHE_TTL_SEC, 5)
+        self.assertFalse(dialer_settings.AGENT_MEMBERSHIP_FROM_REDIS)
+        self.assertEqual(dialer_settings.ACTIVE_CAMPAIGNS_CACHE_TTL_SEC, 1)
+        self.assertEqual(dialer_settings.CAMPAIGN_CACHE_TTL_SEC, 15)
         self.assertEqual(dialer_settings.HIT_RATE_FLOOR, 0.05)
         self.assertEqual(dialer_settings.DROP_RATE_ALPHA, 0.1)
         self.assertEqual(dialer_settings.DEFAULT_ART_SEC, 15.0)
@@ -65,6 +69,22 @@ class PredictiveConstantsTests(unittest.TestCase):
         self.assertEqual(naive_mod.MAX_ABANDON_RATE, dialer_settings.MAX_ABANDON_RATE)
         self.assertEqual(naive_mod.WARM_UP_SAMPLE_SIZE, dialer_settings.WARM_UP_SAMPLE_SIZE)
         self.assertEqual(naive_mod.PREDICTIVE_TICK_MS, dialer_settings.PREDICTIVE_TICK_MS)
+        self.assertEqual(
+            naive_mod.AGENT_QUEUE_CACHE_TTL_SEC,
+            dialer_settings.AGENT_QUEUE_CACHE_TTL_SEC,
+        )
+        self.assertEqual(
+            naive_mod.AGENT_MEMBERSHIP_FROM_REDIS,
+            dialer_settings.AGENT_MEMBERSHIP_FROM_REDIS,
+        )
+        self.assertEqual(
+            naive_mod.ACTIVE_CAMPAIGNS_CACHE_TTL_SEC,
+            dialer_settings.ACTIVE_CAMPAIGNS_CACHE_TTL_SEC,
+        )
+        self.assertEqual(
+            naive_mod.CAMPAIGN_CACHE_TTL_SEC,
+            dialer_settings.CAMPAIGN_CACHE_TTL_SEC,
+        )
         self.assertEqual(naive_mod.HIT_RATE_FLOOR, dialer_settings.HIT_RATE_FLOOR)
         self.assertEqual(naive_mod.DROP_RATE_ALPHA, dialer_settings.DROP_RATE_ALPHA)
         self.assertEqual(naive_mod.DEFAULT_ART_SEC, dialer_settings.DEFAULT_ART_SEC)
@@ -794,21 +814,31 @@ class CampaignThrottleStreakTests(unittest.TestCase):
 
     def tearDown(self):
         try:
+            AverageWorker.connect_redis_dialer()
             r = AverageWorker.REDIS_DIALER_CONNECTION
             r.delete(
                 f'CAMP:{self.campaign_id}:THROTTLE_STREAK',
                 f'CAMP:{self.campaign_id}:THROTTLE_OVER_SINCE',
                 f'CAMP:{self.campaign_id}:THROTTLE_LATCH',
             )
-            r.close()
         except Exception:
             pass
+
+    def _engage_throttle_latch(self, cid, d_max, t0=None):
+        """Wall-clock: tick 1 sets OVER_SINCE; tick 2 after STREAK_SEC engages latch."""
+        sec = dialer_settings.THROTTLE_STREAK_SEC
+        if t0 is None:
+            t0 = 1_700_000_000.0
+        AverageWorker._update_throttle_streak(cid, 0.05, d_max, now_ts=t0)
+        return AverageWorker._update_throttle_streak(
+            cid, 0.05, d_max, now_ts=t0 + sec,
+        )
 
     def test_streak_reaches_sec_engages_latch(self):
         cid = self.campaign_id
         d_max = dialer_settings.MAX_ABANDON_RATE
         sec = dialer_settings.THROTTLE_STREAK_SEC
-        t0 = time.time()
+        t0 = 1_700_000_000.0
         early = AverageWorker._update_throttle_streak(cid, 0.05, d_max, now_ts=t0)
         self.assertFalse(early['force_throttle'])
         engaged = AverageWorker._update_throttle_streak(
@@ -827,7 +857,7 @@ class CampaignThrottleStreakTests(unittest.TestCase):
     def test_reset_over_since_when_drop_below_dmax_without_latch(self):
         cid = self.campaign_id
         d_max = dialer_settings.MAX_ABANDON_RATE
-        t0 = time.time()
+        t0 = 1_700_000_000.0
         AverageWorker._update_throttle_streak(cid, 0.05, d_max, now_ts=t0)
         AverageWorker._update_throttle_streak(cid, 0.05, d_max, now_ts=t0 + 1)
         result = AverageWorker._update_throttle_streak(cid, 0.01, d_max, now_ts=t0 + 2)
@@ -840,10 +870,9 @@ class CampaignThrottleStreakTests(unittest.TestCase):
         cid = self.campaign_id
         d_max = dialer_settings.MAX_ABANDON_RATE
         exit_thr = dialer_settings.THROTTLE_EXIT_RATIO * d_max
-        t0 = time.time()
-        AverageWorker._update_throttle_streak(
-            cid, 0.05, d_max, now_ts=t0 + dialer_settings.THROTTLE_STREAK_SEC,
-        )
+        t0 = 1_700_000_000.0
+        engaged = self._engage_throttle_latch(cid, d_max, t0=t0)
+        self.assertTrue(engaged['latched'])
         mid = (exit_thr + d_max) / 2.0
         held = AverageWorker._update_throttle_streak(cid, mid, d_max, now_ts=t0 + 100)
         self.assertTrue(held['latched'])
@@ -860,10 +889,9 @@ class CampaignThrottleStreakTests(unittest.TestCase):
     def test_throttle_latch_uses_state_ttl_not_pacing_ttl(self):
         cid = self.campaign_id
         d_max = dialer_settings.MAX_ABANDON_RATE
-        t0 = time.time()
-        AverageWorker._update_throttle_streak(
-            cid, 0.05, d_max, now_ts=t0 + dialer_settings.THROTTLE_STREAK_SEC,
-        )
+        t0 = 1_700_000_000.0
+        engaged = self._engage_throttle_latch(cid, d_max, t0=t0)
+        self.assertTrue(engaged['latched'])
         r = AverageWorker.REDIS_DIALER_CONNECTION
         latch_ttl = r.ttl(f'CAMP:{cid}:THROTTLE_LATCH')
         self.assertGreater(latch_ttl, dialer_settings.PACING_SNAPSHOT_TTL_SEC)
@@ -903,10 +931,8 @@ class CampaignThrottleStreakTests(unittest.TestCase):
     def test_caps_batch_should_abort_on_throttle_after_dials(self):
         cid = self.campaign_id
         d_max = dialer_settings.MAX_ABANDON_RATE
-        t0 = time.time()
-        AverageWorker._update_throttle_streak(
-            cid, 0.05, d_max, now_ts=t0 + dialer_settings.THROTTLE_STREAK_SEC,
-        )
+        engaged = self._engage_throttle_latch(cid, d_max)
+        self.assertTrue(engaged['latched'])
         AverageWorker.REDIS_DIALER_CONNECTION.set(f'OML:CALLS:{cid}:DIALER', 1)
         AverageWorker._init_campaign_channel_phases(cid)
         # sin dials aún: no aborta solo por latch (permite el 1er originate)
@@ -1203,7 +1229,8 @@ class DialModePacingTests(unittest.TestCase):
         self._mock_pacing_inputs(
             agents_score=2.0, active=2, max_channels=10, ringing=2, oncall=0)
         AverageWorker.get_predictive_model = MagicMock(return_value=True)
-        AverageWorker.get_boost_factor = MagicMock(return_value=2.0)
+        # boost=1 → target=a_free; con boost>1 el target sube y ya no está "at target"
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.0)
         snapshot_mock = MagicMock(return_value={
             'a_free': 2,
             'total_ready': 2,
@@ -1224,11 +1251,13 @@ class DialModePacingTests(unittest.TestCase):
             'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
             'details': [],
         })
-        # warm-up → progressive R=1 → target=2, unassigned=2 → 0
+        # warm-up + boost=1 → target=2, unassigned=2 → 0
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
         self.assertEqual(allowed, 0)
         AverageWorker.get_boost_factor.assert_called()
         snapshot_mock.assert_called_once_with(self.campaign_id)
+        # Fallback reuses snapshot: no second agent scan via get_number_available_agents
+        AverageWorker.get_number_available_agents.assert_not_called()
         AverageWorker._publish_campaign_pacing.assert_called_once()
         pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
         self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_WARMUP')
@@ -1236,8 +1265,75 @@ class DialModePacingTests(unittest.TestCase):
         self.assertEqual(pub_kwargs['REASON'], 'warmup')
         self.assertEqual(pub_kwargs['GAMMA'], 0.0)
 
+    def test_predictive_warmup_reuses_snapshot_no_second_agent_scan(self):
+        """Predictive→progressive fallback must not call get_number_available_agents."""
+        self._set_power_keys()
+        self._mock_pacing_inputs(
+            agents_score=3.0, active=0, max_channels=10, ringing=0, oncall=0)
+        AverageWorker.get_predictive_model = MagicMock(return_value=True)
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.0)
+        snapshot_mock = MagicMock(return_value={
+            'a_free': 3,
+            'total_ready': 3,
+            'a_oncall': 0.0,
+            'a_postcall': 0.0,
+            'a_pause_acw': 0.0,
+            'a_busy': 0.0,
+            'total_oncall': 0,
+            'total_postcall': 0,
+            'total_pause_acw': 0,
+            'busy_agents': [],
+        })
+        AverageWorker.get_campaign_agent_snapshot = snapshot_mock
+        AverageWorker.get_campaign_att_count = MagicMock(return_value=0)
+        AverageWorker.get_campaign_drop_rate = MagicMock(return_value=None)
+        AverageWorker.get_campaign_p_hit = MagicMock(return_value=None)
+        AverageWorker.get_campaign_a_expected = MagicMock(return_value={
+            'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
+            'details': [],
+        })
+        # warm-up boost=1: target=3, unassigned=0 → 3 (from snapshot a_free)
+        allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
+        self.assertEqual(allowed, 3)
+        snapshot_mock.assert_called_once_with(self.campaign_id)
+        AverageWorker.get_number_available_agents.assert_not_called()
+
+    def test_allowed_parallel_predictive_warmup_uses_campaign_boost(self):
+        """Warm-up aplica initial_boost_factor (no R=1 forzado)."""
+        self._set_power_keys()
+        self._mock_pacing_inputs(
+            agents_score=2.0, active=0, max_channels=20, ringing=0, oncall=0)
+        AverageWorker.get_predictive_model = MagicMock(return_value=True)
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.5)
+        AverageWorker.get_campaign_agent_snapshot = MagicMock(return_value={
+            'a_free': 2,
+            'total_ready': 2,
+            'a_oncall': 0.0,
+            'a_postcall': 0.0,
+            'a_pause_acw': 0.0,
+            'a_busy': 0.0,
+            'total_oncall': 0,
+            'total_postcall': 0,
+            'total_pause_acw': 0,
+            'busy_agents': [],
+        })
+        AverageWorker.get_campaign_att_count = MagicMock(return_value=0)
+        AverageWorker.get_campaign_drop_rate = MagicMock(return_value=None)
+        AverageWorker.get_campaign_p_hit = MagicMock(return_value=None)
+        AverageWorker.get_campaign_a_expected = MagicMock(return_value={
+            'a_expected': 0.0, 't_ring': 15.0, 'aht': 0.0, 'att': 0.0, 'acw': 0.0,
+            'details': [],
+        })
+        # boost=1.5 → target=ceil(2*1.5)=3, unassigned=0 → 3
+        allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
+        self.assertEqual(allowed, 3)
+        pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
+        self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_WARMUP')
+        self.assertEqual(pub_kwargs['REASON'], 'warmup')
+        self.assertEqual(pub_kwargs['C_DIAL'], 3)
+
     def test_allowed_parallel_predictive_warmup_ready_ignores_oncall(self):
-        """Warm-up R=1: READY must dial even if another agent is ONCALL."""
+        """Warm-up con boost: READY marca aunque otro agente esté ONCALL."""
         self._set_power_keys()
         self._mock_pacing_inputs(
             agents_score=1.0, active=1, max_channels=5, ringing=0, oncall=1)
@@ -1262,11 +1358,12 @@ class DialModePacingTests(unittest.TestCase):
             'a_expected': 0.9, 't_ring': 6.0, 'aht': 50.0, 'att': 30.0, 'acw': 20.0,
             'details': [],
         })
+        # boost=1.5 → target=ceil(1*1.5)=2, unassigned=0 → 2
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
-        self.assertEqual(allowed, 1)
+        self.assertEqual(allowed, 2)
         pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
         self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_WARMUP')
-        self.assertEqual(pub_kwargs['C_DIAL'], 1)
+        self.assertEqual(pub_kwargs['C_DIAL'], 2)
 
     def test_resolve_dial_mode_predictive_disabled_by_ff(self):
         self._set_power_keys()
@@ -1375,13 +1472,14 @@ class DialModePacingTests(unittest.TestCase):
             'force_throttle': True,
             'event': 'THROTTLE_ENGAGED',
         })
-        # latched throttle → progressive R=1 → target=2, unassigned=2 → 0
+        # latched throttle → progressive con boost=2.0 → target=ceil(2*2)=4,
+        # unassigned(ringing)=2 → C_DIAL=2
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
-        self.assertEqual(allowed, 0)
+        self.assertEqual(allowed, 2)
         AverageWorker._publish_campaign_pacing.assert_called_once()
         pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
         self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_THROTTLED')
-        self.assertEqual(pub_kwargs['C_DIAL'], 0)
+        self.assertEqual(pub_kwargs['C_DIAL'], 2)
         self.assertEqual(pub_kwargs['GAMMA'], 0.0)
         self.assertEqual(pub_kwargs['REASON'], 'throttle_streak')
         self.assertEqual(pub_kwargs['DROP_RATE'], 0.05)
@@ -1389,7 +1487,7 @@ class DialModePacingTests(unittest.TestCase):
         self.assertEqual(pub_kwargs['THROTTLE_LATCHED'], 1)
 
     def test_allowed_parallel_predictive_throttled_ready_ignores_oncall(self):
-        """Throttled R=1 still dials for READY when only other agent is ONCALL."""
+        """Throttled con boost de campaña: READY disca aunque otro agente esté ONCALL."""
         self._set_power_keys()
         self._mock_pacing_inputs(
             agents_score=1.0, active=1, max_channels=5, ringing=0, oncall=1)
@@ -1421,11 +1519,52 @@ class DialModePacingTests(unittest.TestCase):
             'force_throttle': True,
             'event': None,
         })
+        # boost=1.5 → target=ceil(1.0*1.5)=2, unassigned=0 → C_DIAL=2
+        allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
+        self.assertEqual(allowed, 2)
+        pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
+        self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_THROTTLED')
+        self.assertEqual(pub_kwargs['C_DIAL'], 2)
+
+    def test_allowed_parallel_predictive_throttled_boost_one_is_r1(self):
+        """Con boost=1.0 el throttle latched equivale a progresivo R=1."""
+        self._set_power_keys()
+        self._mock_pacing_inputs(
+            agents_score=1.0, active=1, max_channels=5, ringing=0, oncall=1)
+        AverageWorker.get_predictive_model = MagicMock(return_value=True)
+        AverageWorker.get_boost_factor = MagicMock(return_value=1.0)
+        AverageWorker.get_campaign_agent_snapshot = MagicMock(return_value={
+            'a_free': 1,
+            'total_ready': 1,
+            'a_oncall': 1.0,
+            'a_postcall': 0.0,
+            'a_pause_acw': 0.0,
+            'a_busy': 1.0,
+            'total_oncall': 1,
+            'total_postcall': 0,
+            'total_pause_acw': 0,
+            'busy_agents': [{'agent_id': 1}],
+        })
+        AverageWorker.get_campaign_att_count = MagicMock(return_value=100)
+        AverageWorker.get_campaign_drop_rate = MagicMock(return_value=0.17)
+        AverageWorker.get_campaign_p_hit = MagicMock(return_value=0.9)
+        AverageWorker.get_campaign_metrics = MagicMock(return_value={})
+        AverageWorker.get_campaign_a_expected = MagicMock(return_value={
+            'a_expected': 0.98, 't_ring': 6.0, 'aht': 50.0, 'att': 30.0, 'acw': 20.0,
+            'details': [],
+        })
+        AverageWorker._update_throttle_streak = MagicMock(return_value={
+            'streak': dialer_settings.THROTTLE_STREAK_K,
+            'latched': True,
+            'force_throttle': True,
+            'event': None,
+        })
         allowed = AverageWorker.allowed_parallel_contact_attempts(self.campaign_id)
         self.assertEqual(allowed, 1)
         pub_kwargs = AverageWorker._publish_campaign_pacing.call_args.kwargs
         self.assertEqual(pub_kwargs['MODE'], 'PREDICTIVE_THROTTLED')
         self.assertEqual(pub_kwargs['C_DIAL'], 1)
+        self.assertEqual(pub_kwargs['REASON'], 'throttle_streak')
 
     def test_allowed_parallel_predictive_soft_hold_when_drop_ge_dmax_no_latch(self):
         """D≥D_max sin latch: soft floor (γ=floor), still predictive C_dial>0."""
@@ -1613,6 +1752,212 @@ class PredictivePacerUnitTests(unittest.TestCase):
         self.assertEqual(apply_channel_caps(5, 0), 0)
 
 
+class AgentMembershipRedisTests(unittest.TestCase):
+    """Redis membership path (flag on) with SQL fallback."""
+
+    campaign_id = 4
+
+    def setUp(self):
+        self._orig_flag = naive_mod.AGENT_MEMBERSHIP_FROM_REDIS
+        self._orig_oml = AverageWorker.REDIS_OML_CONNECTION
+        self._orig_dialer = AverageWorker.REDIS_DIALER_CONNECTION
+        self._orig_connect_oml = AverageWorker.connect_redis_oml
+        self._orig_connect_dialer = AverageWorker.connect_redis_dialer
+        self._orig_sql = AverageWorker._get_agent_ids_campaign_sql
+        self._orig_get = AverageWorker.get_agent_ids_campaign
+        AverageWorker.connect_redis_oml = MagicMock()
+        AverageWorker.connect_redis_dialer = MagicMock()
+        AverageWorker._invalidate_agent_membership_cache()
+
+    def tearDown(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = self._orig_flag
+        AverageWorker.REDIS_OML_CONNECTION = self._orig_oml
+        AverageWorker.REDIS_DIALER_CONNECTION = self._orig_dialer
+        AverageWorker.connect_redis_oml = self._orig_connect_oml
+        AverageWorker.connect_redis_dialer = self._orig_connect_dialer
+        AverageWorker._get_agent_ids_campaign_sql = self._orig_sql
+        AverageWorker.get_agent_ids_campaign = self._orig_get
+        AverageWorker._invalidate_agent_membership_cache()
+
+    def _mock_redis_membership(self, campaign_agents, agent_campaigns, active):
+        """campaign_agents: set/list; agent_campaigns: {agent_id: set}; active: set."""
+        oml = MagicMock()
+        dialer = MagicMock()
+        active_box = {'ids': set(active)}
+
+        def oml_smembers(key):
+            if key == f'OML:CAMPAIGN-AGENTS:{self.campaign_id}':
+                return {str(a) for a in campaign_agents}
+            if key.startswith('OML:AGENT-CAMPAIGNS:'):
+                aid = int(key.rsplit(':', 1)[-1])
+                return {str(c) for c in agent_campaigns.get(aid, set())}
+            return set()
+
+        def dialer_smembers(key):
+            if key == AverageWorker.ACTIVE_CAMPAIGNS_SET:
+                return {str(c) for c in active_box['ids']}
+            return set()
+
+        def pipeline():
+            pipe = MagicMock()
+            keys = []
+
+            def pipe_smembers(key):
+                keys.append(key)
+                return pipe
+
+            def pipe_execute():
+                return [oml_smembers(k) for k in keys]
+
+            pipe.smembers.side_effect = pipe_smembers
+            pipe.execute.side_effect = pipe_execute
+            return pipe
+
+        oml.smembers.side_effect = oml_smembers
+        oml.pipeline.side_effect = pipeline
+        dialer.smembers.side_effect = dialer_smembers
+        AverageWorker.REDIS_OML_CONNECTION = oml
+        AverageWorker.REDIS_DIALER_CONNECTION = dialer
+        return oml, dialer, active_box
+
+    def test_redis_path_single_queue(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        self._mock_redis_membership(
+            campaign_agents={10, 20},
+            agent_campaigns={10: {4}, 20: {4}},
+            active={4},
+        )
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {10: 1, 20: 1})
+
+    def test_redis_path_multiqueue_weight(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        self._mock_redis_membership(
+            campaign_agents={9},
+            agent_campaigns={9: {4, 8}},
+            active={4, 8},
+        )
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {9: 2})
+
+    def test_redis_path_includes_self_when_active_empty(self):
+        """campaigns:active vacío → count=1 (fuerza id_campaign)."""
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        self._mock_redis_membership(
+            campaign_agents={7},
+            agent_campaigns={7: set()},
+            active=set(),
+        )
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {7: 1})
+
+    def test_redis_path_ignores_inactive_agent_campaigns(self):
+        """Inbound/paused camps in AGENT-CAMPAIGNS no inflan queue_count."""
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        self._mock_redis_membership(
+            campaign_agents={5},
+            agent_campaigns={5: {4, 99}},  # 99 not in campaigns:active
+            active={4},
+        )
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {5: 1})
+
+    def test_redis_error_falls_back_to_sql(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        oml = MagicMock()
+        oml.smembers.side_effect = RuntimeError('redis down')
+        AverageWorker.REDIS_OML_CONNECTION = oml
+        AverageWorker.REDIS_DIALER_CONNECTION = MagicMock()
+        AverageWorker._get_agent_ids_campaign_sql = MagicMock(
+            return_value={42: 1},
+        )
+        AverageWorker._get_agent_ids_campaign_sql_cached.cache_clear()
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {42: 1})
+        AverageWorker._get_agent_ids_campaign_sql.assert_called_once_with(
+            self.campaign_id,
+        )
+
+    def test_flag_off_uses_sql_not_redis(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = False
+        oml = MagicMock()
+        AverageWorker.REDIS_OML_CONNECTION = oml
+        AverageWorker._get_agent_ids_campaign_sql = MagicMock(
+            return_value={1: 1},
+        )
+        AverageWorker._get_agent_ids_campaign_sql_cached.cache_clear()
+        result = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(result, {1: 1})
+        AverageWorker._get_agent_ids_campaign_sql.assert_called_once()
+        oml.smembers.assert_not_called()
+
+    def test_campaign_agents_list_cache_hit(self):
+        """Second call reuses CAMPAIGN-AGENTS list (1 SMEMBERS to that key)."""
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        oml, dialer, _ = self._mock_redis_membership(
+            campaign_agents={10, 20},
+            agent_campaigns={10: {4}, 20: {4}},
+            active={4},
+        )
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        camp_key = f'OML:CAMPAIGN-AGENTS:{self.campaign_id}'
+        camp_calls = [
+            c for c in oml.smembers.call_args_list if c.args and c.args[0] == camp_key
+        ]
+        self.assertEqual(len(camp_calls), 1)
+
+    def test_active_campaigns_cache_hit(self):
+        """Second call reuses campaigns:active (1 SMEMBERS on dialer)."""
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        oml, dialer, _ = self._mock_redis_membership(
+            campaign_agents={10},
+            agent_campaigns={10: {4}},
+            active={4},
+        )
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(dialer.smembers.call_count, 1)
+
+    def test_active_cache_clear_refreshes_queue_count(self):
+        """Agents list cached; clearing only active cache updates shared agent q."""
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        oml, dialer, active_box = self._mock_redis_membership(
+            campaign_agents={9},
+            agent_campaigns={9: {4, 8}},
+            active={4},
+        )
+        first = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(first, {9: 1})
+        active_box['ids'] = {4, 8}
+        AverageWorker._get_active_campaign_ids_cached.cache_clear()
+        second = AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        self.assertEqual(second, {9: 2})
+        # CAMPAIGN-AGENTS still served from cache
+        camp_key = f'OML:CAMPAIGN-AGENTS:{self.campaign_id}'
+        camp_calls = [
+            c for c in oml.smembers.call_args_list if c.args and c.args[0] == camp_key
+        ]
+        self.assertEqual(len(camp_calls), 1)
+
+    def test_invalidate_membership_cache_refetches_redis(self):
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = True
+        oml, dialer, _ = self._mock_redis_membership(
+            campaign_agents={10},
+            agent_campaigns={10: {4}},
+            active={4},
+        )
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        AverageWorker._invalidate_agent_membership_cache()
+        AverageWorker.get_agent_ids_campaign(self.campaign_id)
+        camp_key = f'OML:CAMPAIGN-AGENTS:{self.campaign_id}'
+        camp_calls = [
+            c for c in oml.smembers.call_args_list if c.args and c.args[0] == camp_key
+        ]
+        self.assertEqual(len(camp_calls), 2)
+        self.assertEqual(dialer.smembers.call_count, 2)
+
+
 class CampaignAgentSnapshotTests(unittest.TestCase):
     """Unit tests for READY + busy agent snapshot used by predictive pacing."""
 
@@ -1620,9 +1965,11 @@ class CampaignAgentSnapshotTests(unittest.TestCase):
 
     def setUp(self):
         self._agent_hashes = {}
+        self._pipeline_execute_count = 0
         self._orig_oml_redis = AverageWorker.REDIS_OML_CONNECTION
         self._orig_connect = AverageWorker.connect_redis_oml
         self._orig_get_ids = AverageWorker.get_agent_ids_campaign
+        self._orig_oml_conn = AverageWorker.get_oml_connection
         self._orig_dialer_redis = AverageWorker.REDIS_DIALER_CONNECTION
         self._orig_get_predictive = AverageWorker.get_predictive_model
         self._orig_get_agents = AverageWorker.get_number_available_agents
@@ -1639,6 +1986,7 @@ class CampaignAgentSnapshotTests(unittest.TestCase):
 
         mock_redis = MagicMock()
         self._cooldown_agents = set()
+        self._mock_oml_redis = mock_redis
 
         def hmget(key, *fields):
             data = self._agent_hashes.get(key, {})
@@ -1654,15 +2002,51 @@ class CampaignAgentSnapshotTests(unittest.TestCase):
             except (TypeError, ValueError):
                 return 1 if agent_id in self._cooldown_agents else 0
 
+        def pipeline():
+            pipe = MagicMock()
+            commands = []
+
+            def pipe_hmget(key, *fields):
+                commands.append(('hmget', key, fields))
+                return pipe
+
+            def pipe_exists(key):
+                commands.append(('exists', key))
+                return pipe
+
+            def pipe_execute():
+                self._pipeline_execute_count += 1
+                results = []
+                for cmd in commands:
+                    if cmd[0] == 'hmget':
+                        _, key, fields = cmd
+                        results.append(hmget(key, *fields))
+                    elif cmd[0] == 'exists':
+                        _, key = cmd
+                        results.append(exists(key))
+                commands.clear()
+                return results
+
+            pipe.hmget.side_effect = pipe_hmget
+            pipe.exists.side_effect = pipe_exists
+            pipe.execute.side_effect = pipe_execute
+            return pipe
+
         mock_redis.hmget.side_effect = hmget
         mock_redis.exists.side_effect = exists
+        mock_redis.pipeline.side_effect = pipeline
         AverageWorker.REDIS_OML_CONNECTION = mock_redis
         AverageWorker.connect_redis_oml = MagicMock()
+        try:
+            AverageWorker.get_agent_ids_campaign.cache_clear()
+        except AttributeError:
+            pass
 
     def tearDown(self):
         AverageWorker.REDIS_OML_CONNECTION = self._orig_oml_redis
         AverageWorker.connect_redis_oml = self._orig_connect
         AverageWorker.get_agent_ids_campaign = self._orig_get_ids
+        AverageWorker.get_oml_connection = self._orig_oml_conn
         AverageWorker.REDIS_DIALER_CONNECTION = self._orig_dialer_redis
         AverageWorker.get_predictive_model = self._orig_get_predictive
         AverageWorker.get_number_available_agents = self._orig_get_agents
@@ -1676,6 +2060,10 @@ class CampaignAgentSnapshotTests(unittest.TestCase):
         AverageWorker.get_boost_factor = self._orig_get_boost
         AverageWorker.get_campaign_p_hit = self._orig_get_p_hit
         AverageWorker.get_campaign_metrics = self._orig_get_metrics
+        try:
+            AverageWorker.get_agent_ids_campaign.cache_clear()
+        except AttributeError:
+            pass
 
     def _set_agent(self, agent_id, status, timestamp=None):
         payload = {'STATUS': status}
@@ -1757,6 +2145,62 @@ class CampaignAgentSnapshotTests(unittest.TestCase):
         a_free, total = AverageWorker.get_number_available_agents(self.campaign_id)
         self.assertEqual(a_free, 1)
         self.assertEqual(total, 1)
+
+    def test_snapshot_uses_single_pipeline_execute(self):
+        AverageWorker.get_agent_ids_campaign = MagicMock(
+            return_value={1: 1, 2: 1, 3: 1},
+        )
+        now = int(time.time())
+        self._set_agent(1, 'READY', timestamp=100)
+        self._set_agent(2, 'ONCALL', timestamp=now - 10)
+        self._set_agent(3, 'READY', timestamp=100)
+        snap = AverageWorker.get_campaign_agent_snapshot(self.campaign_id)
+        self.assertEqual(snap['total_ready'], 2)
+        self.assertEqual(snap['total_oncall'], 1)
+        self._mock_oml_redis.pipeline.assert_called()
+        self.assertEqual(self._pipeline_execute_count, 1)
+        self.assertEqual(self._mock_oml_redis.hmget.call_count, 0)
+
+    def test_get_agent_ids_campaign_short_cache(self):
+        """Membership SQL is cached within DIALER_AGENT_QUEUE_CACHE_TTL_SEC."""
+        AverageWorker.get_agent_ids_campaign = self._orig_get_ids
+        AverageWorker._get_agent_ids_campaign_sql_cached.cache_clear()
+        fetch_calls = {'n': 0}
+        rows = [(10, 1), (20, 2)]
+
+        class FakeCursor:
+            def execute(self, *args, **kwargs):
+                fetch_calls['n'] += 1
+
+            def fetchall(self):
+                return list(rows)
+
+        class FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def cursor(self):
+                return FakeCursor()
+
+        AverageWorker.get_oml_connection = MagicMock(return_value=FakeConn())
+        orig_flag = naive_mod.AGENT_MEMBERSHIP_FROM_REDIS
+        naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = False
+        try:
+            first = AverageWorker.get_agent_ids_campaign(99901)
+            second = AverageWorker.get_agent_ids_campaign(99901)
+            self.assertEqual(first, {10: 1, 20: 2})
+            self.assertEqual(second, first)
+            self.assertEqual(fetch_calls['n'], 1)
+            AverageWorker._get_agent_ids_campaign_sql_cached.cache_clear()
+            third = AverageWorker.get_agent_ids_campaign(99901)
+            self.assertEqual(third, {10: 1, 20: 2})
+            self.assertEqual(fetch_calls['n'], 2)
+        finally:
+            naive_mod.AGENT_MEMBERSHIP_FROM_REDIS = orig_flag
+            AverageWorker._get_agent_ids_campaign_sql_cached.cache_clear()
 
     def test_predictive_uses_a_expected_in_cdial(self):
         """Post warm-up: busy snapshot + A_expected feeds C_dial (not progressive R=1)."""
@@ -2017,11 +2461,15 @@ class MyTestSuite(unittest.TestCase):
         self.fetchmany_counter = 0
         AverageWorker.get_incidence_rule.cache_clear()
         AverageWorker.get_incidence_rule_disposition.cache_clear()
+        AverageWorker.get_opening_hours.cache_clear()
+        AverageWorker._ALMOST_NO_CONTACTS_TS.clear()
         self._create_campaign()
 
     def tearDown(self):
         AverageWorker.get_incidence_rule.cache_clear()
         AverageWorker.get_incidence_rule_disposition.cache_clear()
+        AverageWorker.get_opening_hours.cache_clear()
+        AverageWorker._ALMOST_NO_CONTACTS_TS.clear()
         self.clean_databases()
 
     @classmethod
@@ -2429,20 +2877,24 @@ class MyTestSuite(unittest.TestCase):
             self.assertEqual(cursor_dialer.fetchall(), [])
 
     def test_job_entry_is_saved_if_error(self):
+        orig_clean = AverageWorker.clean_selected_contacts
         AverageWorker.clean_selected_contacts = MagicMock(side_effect=ValueError)
-        payload = {
-            'id_campaign': 4,
-            'sync_omnileads': False
-        }
-        payload_bytes = self.encode_payload(payload)
-        job = GearmanJob(None, None, b'start-campaign',
-                         bytes(str(uuid.uuid4()), encoding='utf8'), payload_bytes)
-        with self.assertRaises(ValueError):
-            AverageWorker.start_campaign(self.worker, job)
-        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn_dialer:
-            cursor_dialer = conn_dialer.cursor()
-            cursor_dialer.execute('SELECT * from jobs;')
-            self.assertEqual(len(cursor_dialer.fetchall()), 1)
+        try:
+            payload = {
+                'id_campaign': 4,
+                'sync_omnileads': False
+            }
+            payload_bytes = self.encode_payload(payload)
+            job = GearmanJob(None, None, b'start-campaign',
+                             bytes(str(uuid.uuid4()), encoding='utf8'), payload_bytes)
+            with self.assertRaises(ValueError):
+                AverageWorker.start_campaign(self.worker, job)
+            with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn_dialer:
+                cursor_dialer = conn_dialer.cursor()
+                cursor_dialer.execute('SELECT * from jobs;')
+                self.assertEqual(len(cursor_dialer.fetchall()), 1)
+        finally:
+            AverageWorker.clean_selected_contacts = orig_clean
 
     def test_contacts_without_phone_not_imported(self):
         self.fetchmany_counter = 0
@@ -2476,13 +2928,15 @@ class MyTestSuite(unittest.TestCase):
 
     def test_amd_event_apply_incidence_rules(self):
         AverageWorker.GM_CLIENT.submit_job = MagicMock()
+        AverageWorker.get_incidence_rule.cache_clear()
         with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn_dialer:
             cursor_dialer = conn_dialer.cursor()
+            # AMD lookup aliases to TERMINATED (UI Contestador) via INCIDENCE_RULE_EVENT_MAP.
             cursor_dialer.execute(
                 """INSERT INTO incidence_rules (id, status, status_custom, max_attempt,
                 retry_later, in_mode, campaign_id) VALUES
                 (%s, %s, %s, %s, %s, %s, %s);""",
-                (3, STATUS_AMD_MACHINE, 'amd', 1, 7, 1, 4))
+                (3, STATUS_TERMINATED, 'CONTESTADOR', 1, 7, 1, 4))
         # testing endpoint add disposition for incidence rule
         job = GearmanJob(
             None, None, b'add-incidence-rule-disposition',
@@ -2553,6 +3007,68 @@ class MyTestSuite(unittest.TestCase):
         expected_datetime = datetime.datetime.combine(current_date, datetime.time(17, 10))
         self.assertEqual(params_scheduler['datetime_start'],
                          expected_datetime.strftime('%d/%m/%y %H:%M:%S'))
+
+    def test_next_allowed_date_uses_sunday_first_order(self):
+        """Hoy lunes (DOW=1), solo martes habilitado -> mañana; no saltea ni corre."""
+        today = datetime.date(2026, 12, 7)  # lunes
+        # sunday..saturday: solo martes (idx 2)
+        perms = (False, False, True, False, False, False, False)
+        res = AverageWorker.get_next_day_of_week_allowed(
+            perms, 1, today, datetime.time(9, 0))
+        self.assertEqual(
+            res, datetime.datetime.combine(today + timedelta(days=1), datetime.time(9, 0)))
+        # solo miércoles habilitado -> en 2 días
+        perms = (False, False, False, True, False, False, False)
+        res = AverageWorker.get_next_day_of_week_allowed(
+            perms, 1, today, datetime.time(9, 0))
+        self.assertEqual(
+            res, datetime.datetime.combine(today + timedelta(days=2), datetime.time(9, 0)))
+
+    def test_next_allowed_date_only_today_enabled_goes_seven_days(self):
+        """Único día habilitado = hoy y ya pasó el horario: +7 días, no hoy (pasado)."""
+        today = datetime.date(2026, 12, 7)  # lunes
+        perms = (False, True, False, False, False, False, False)
+        res = AverageWorker.get_next_day_of_week_allowed(
+            perms, 1, today, datetime.time(9, 0))
+        self.assertEqual(
+            res, datetime.datetime.combine(today + timedelta(days=7), datetime.time(9, 0)))
+
+    def test_next_allowed_date_no_days_returns_none(self):
+        today = datetime.date(2026, 12, 7)
+        res = AverageWorker.get_next_day_of_week_allowed(
+            (False,) * 7, 1, today, datetime.time(9, 0))
+        self.assertIsNone(res)
+
+    def test_get_next_allowed_date_unpacks_sunday_first(self):
+        today = datetime.date(2026, 12, 7)  # lunes, hora ya pasada
+        # campaign_info en orden sunday..saturday: solo domingo
+        info = (datetime.time(9, 0), datetime.time(18, 0),
+                True, False, False, False, False, False, False)
+        extra = (True, 1, None, today, 19, 0, info)
+        res = AverageWorker.get_next_allowed_date(4, extra)
+        self.assertEqual(
+            res, datetime.datetime.combine(today + timedelta(days=6), datetime.time(9, 0)))
+
+    def test_opening_hours_campaign_info_select_is_sunday_first(self):
+        import inspect
+        for fn in (AverageWorker.get_opening_hours, AverageWorker._opening_hours_match_sql):
+            src = inspect.getsource(fn)
+            self.assertIn("'sunday,monday,tuesday,wednesday,thursday,friday,saturday", src)
+
+    def test_process_campaign_without_enabled_days_does_not_loop(self):
+        current_date = datetime.datetime.now().date()
+        extra_info = (False, 0, False, current_date, 17, 9,
+                      (datetime.time(17, 10), datetime.time(17, 17),
+                       False, False, False, False, False, False, False))
+        AverageWorker.opening_hours_match = MagicMock(return_value=(False, extra_info))
+        AverageWorker.set_campaign_status(4, ACTIVE)
+        AverageWorker.GM_CLIENT.submit_job = MagicMock()
+        job = GearmanJob(None, None, b'process-campaign',
+                         bytes(str(uuid.uuid4()), encoding='utf8'),
+                         b'{"id_campaign": "4"}')
+        AverageWorker.process_campaign(self.worker, job)
+        for call in AverageWorker.GM_CLIENT.submit_job.call_args_list:
+            self.assertNotEqual(call[0][0], 'schedule-agenda')
 
     def test_create_campaign_sets_priority(self):
         priority = int(AverageWorker.REDIS_DIALER_CONNECTION.hget(
@@ -2645,53 +3161,53 @@ class MyTestSuite(unittest.TestCase):
         como finalizado si el número está en blacklist.
         """
         # 1. Configurar Mock de Blacklist para que diga que SÍ está bloqueado
+        orig_blacklisted = AverageWorker.is_blacklisted
         AverageWorker.is_blacklisted = MagicMock(return_value=True)
 
         # 2. Mockear intento de llamada (no debería llamarse)
         AverageWorker.attempt_contact_asterisk = MagicMock()
 
-        # 3. Crear el Job
-        contact_id = 1
-        phone_number = "6093017590"
-        job_data = {
-            "contact": [contact_id, 4, phone_number],
-            "id_campaign": 4
-        }
-        job = GearmanJob(
-            None, None, b'process-contact',
-            bytes(str(uuid.uuid4()), encoding='utf8'),
-            self.encode_payload(job_data)
-        )
-
-        # 4. Ejecutar el worker
-        result = AverageWorker.process_contact(self.worker, job)
-
-        # 5. Aserciones (Verificaciones)
-
-        # a) El worker debe devolver el mensaje de skip
-        self.assertEqual(result, b'Contact skipped: Blacklisted')
-
-        # b) NO debe haber intentado llamar a Asterisk
-        AverageWorker.attempt_contact_asterisk.assert_not_called()
-
-        # c) Debe haber actualizado la DB a FINALIZED_NOCONTACT (2)
-        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn_dialer:
-            cursor_dialer = conn_dialer.cursor()
-            cursor_dialer.execute(
-                "SELECT final_status, schedule_aborted FROM contact_in_campaign "
-                "WHERE id_contact = %s AND id_campaign = %s;",
-                (contact_id, 4)
+        try:
+            # 3. Crear el Job
+            contact_id = 1
+            phone_number = "6093017590"
+            job_data = {
+                "contact": [contact_id, 4, phone_number],
+                "id_campaign": 4
+            }
+            job = GearmanJob(
+                None, None, b'process-contact',
+                bytes(str(uuid.uuid4()), encoding='utf8'),
+                self.encode_payload(job_data)
             )
-            row = cursor_dialer.fetchone()
-            self.assertIsNotNone(row)
-            # final_status
-            self.assertEqual(row[0], FINALIZED_NOCONTACT)
-            # schedule_aborted false (ya se procesó)
-            self.assertEqual(row[1], False)
 
-        # Restaurar el mock original para no afectar otros tests si fuera necesario
-        # (aunque en setUp se recrea gran parte, es buena práctica si es método de clase)
-        del AverageWorker.is_blacklisted
+            # 4. Ejecutar el worker
+            result = AverageWorker.process_contact(self.worker, job)
+
+            # 5. Aserciones (Verificaciones)
+
+            # a) El worker debe devolver el mensaje de skip
+            self.assertEqual(result, b'Contact skipped: Blacklisted')
+
+            # b) NO debe haber intentado llamar a Asterisk
+            AverageWorker.attempt_contact_asterisk.assert_not_called()
+
+            # c) Debe haber actualizado la DB a FINALIZED_NOCONTACT (2)
+            with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn_dialer:
+                cursor_dialer = conn_dialer.cursor()
+                cursor_dialer.execute(
+                    "SELECT final_status, schedule_aborted FROM contact_in_campaign "
+                    "WHERE id_contact = %s AND id_campaign = %s;",
+                    (contact_id, 4)
+                )
+                row = cursor_dialer.fetchone()
+                self.assertIsNotNone(row)
+                # final_status
+                self.assertEqual(row[0], FINALIZED_NOCONTACT)
+                # schedule_aborted false (ya se procesó)
+                self.assertEqual(row[1], False)
+        finally:
+            AverageWorker.is_blacklisted = orig_blacklisted
 
     def test_handle_campaign_general(self):
         process_campaign_cm = AverageWorker.process_campaign
@@ -2938,6 +3454,193 @@ class MyTestSuite(unittest.TestCase):
         val = AverageWorker.REDIS_DIALER_CONNECTION.get('OML:CALLS:4:DIALER')
         self.assertEqual(int(val), 0)
 
+    def test_dialer_indexes_created_in_postgres(self):
+        with AverageWorker.get_dialer_connection():
+            pass
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE schemaname = 'public' AND tablename = 'contact_in_campaign'"
+            )
+            names = {r[0] for r in cur.fetchall()}
+        self.assertIn('idx_contact_in_campaign_camp_status', names)
+        self.assertIn('idx_contact_in_campaign_camp_final_status', names)
+        self.assertIn('idx_cic_camp_sched_aborted', names)
+
+    def _reset_index_flags(self):
+        AverageWorker._DIALER_INDEXES_ENSURED = False
+        AverageWorker._DIALER_INDEXES_BUILDING = False
+        AverageWorker._DIALER_INDEXES_NEXT_CHECK = 0.0
+
+    def test_ensure_dialer_indexes_noop_when_present(self):
+        with AverageWorker.get_dialer_connection():
+            pass
+        self._reset_index_flags()
+        with patch.object(AverageWorker, '_build_dialer_indexes') as build, \
+                patch('threading.Thread') as thread:
+            AverageWorker._ensure_dialer_indexes_once()
+        build.assert_not_called()
+        thread.assert_not_called()
+        self.assertTrue(AverageWorker._DIALER_INDEXES_ENSURED)
+
+    def test_build_dialer_indexes_recreates_missing_and_invalid(self):
+        with AverageWorker.get_dialer_connection():
+            pass
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR,
+                             autocommit=True) as conn:
+            conn.execute('DROP INDEX IF EXISTS public.idx_cic_camp_sched_aborted')
+        missing, invalid = AverageWorker._dialer_indexes_state()
+        self.assertEqual(missing, ['idx_cic_camp_sched_aborted'])
+        self.assertEqual(invalid, [])
+        self.assertTrue(AverageWorker._build_dialer_indexes())
+        self.assertEqual(AverageWorker._dialer_indexes_state(), ([], []))
+
+    def test_ensure_dialer_indexes_spawns_background_build_when_missing(self):
+        self._reset_index_flags()
+        with patch.object(AverageWorker, '_dialer_indexes_state',
+                          return_value=(['idx_cic_camp_sched_aborted'], [])), \
+                patch('threading.Thread') as thread:
+            AverageWorker._ensure_dialer_indexes_once()
+            # Segunda llamada mientras construye: no lanza otro hilo.
+            AverageWorker._ensure_dialer_indexes_once()
+        self.assertEqual(thread.call_count, 1)
+        thread.return_value.start.assert_called_once()
+        self.assertTrue(AverageWorker._DIALER_INDEXES_BUILDING)
+        self.assertFalse(AverageWorker._DIALER_INDEXES_ENSURED)
+        self._reset_index_flags()
+
+    def test_build_dialer_indexes_bg_failure_schedules_retry(self):
+        self._reset_index_flags()
+        AverageWorker._DIALER_INDEXES_BUILDING = True
+        with patch.object(AverageWorker, '_build_dialer_indexes',
+                          side_effect=RuntimeError('boom')):
+            AverageWorker._build_dialer_indexes_bg()
+        self.assertFalse(AverageWorker._DIALER_INDEXES_BUILDING)
+        self.assertFalse(AverageWorker._DIALER_INDEXES_ENSURED)
+        self.assertGreater(AverageWorker._DIALER_INDEXES_NEXT_CHECK,
+                           time.monotonic())
+        self._reset_index_flags()
+
+    def test_build_dialer_indexes_skips_when_advisory_lock_held(self):
+        with AverageWorker.get_dialer_connection():
+            pass
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR,
+                             autocommit=True) as holder:
+            holder.execute('SELECT pg_advisory_lock(%s)',
+                           (AverageWorker._DIALER_INDEXES_ADVISORY_KEY,))
+            try:
+                self.assertFalse(AverageWorker._build_dialer_indexes())
+            finally:
+                holder.execute('SELECT pg_advisory_unlock(%s)',
+                               (AverageWorker._DIALER_INDEXES_ADVISORY_KEY,))
+
+    def test_all_contacts_were_attempted_exists_queries(self):
+        import inspect
+        src = '\n'.join(
+            ln for ln in inspect.getsource(
+                AverageWorker.all_contacts_were_attempted
+            ).splitlines()
+            if not ln.lstrip().startswith('#')
+        )
+        self.assertNotIn('COUNT(*)', src)
+        self.assertIn('LIMIT 1', src)
+        # Con contactos CREATED iniciales → False
+        self.assertFalse(AverageWorker.all_contacts_were_attempted(4))
+        self._seed_contacts_consumed_for_autofinalize()
+        self.assertTrue(AverageWorker.all_contacts_were_attempted(4))
+        # Una agenda abortada sola también cuenta como pendiente.
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            conn.cursor().execute(
+                'UPDATE contact_in_campaign SET schedule_aborted = true '
+                'WHERE id_campaign = 4 AND id_contact = 1'
+            )
+        self.assertFalse(AverageWorker.all_contacts_were_attempted(4))
+
+    def test_opening_hours_cached_avoids_sql_per_call(self):
+        AverageWorker.get_opening_hours.cache_clear()
+        with patch.object(
+            AverageWorker, 'get_dialer_connection',
+            wraps=AverageWorker.get_dialer_connection,
+        ) as get_conn:
+            AverageWorker.is_allowed_to_call(4)
+            first_calls = get_conn.call_count
+            self.assertEqual(first_calls, 1)
+            for _ in range(5):
+                AverageWorker.is_allowed_to_call(4)
+            # 5 llamadas adicionales desde cache: 0 conexiones SQL extra.
+            self.assertEqual(get_conn.call_count, first_calls)
+
+    def test_opening_hours_match_evaluates_weekday_and_hours(self):
+        # Miércoles 2026-12-09 (DOW=3): solo miércoles habilitado, 09:00..18:00.
+        row = (
+            datetime.date(2026, 12, 1), datetime.date(2026, 12, 31),
+            datetime.time(9, 0), datetime.time(18, 0),
+            False, False, False, True, False, False, False,
+        )
+        with patch.object(AverageWorker, 'get_opening_hours', return_value=row):
+            fake_dt = MagicMock(wraps=datetime.datetime)
+            fake_dt.now.return_value = datetime.datetime(2026, 12, 9, 12, 0, 0)
+            with patch.object(naive_mod.datetime, 'datetime', fake_dt):
+                ok, extra = AverageWorker.is_allowed_to_call(4)
+                self.assertTrue(ok)
+                self.assertIsNone(extra)
+            fake_dt.now.return_value = datetime.datetime(2026, 12, 9, 20, 0, 0)
+            with patch.object(naive_mod.datetime, 'datetime', fake_dt):
+                ok, extra = AverageWorker.is_allowed_to_call(4)
+                self.assertFalse(ok)
+                self.assertEqual(extra[1], 3)  # DOW miércoles
+
+    def test_send_reports_coalesces_sql_aggregations(self):
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        r.delete('OML:REPORT_AGG_LOCK:4', 'CAMP:4:COUNTER', 'CAMP:4:COUNTER_PREV')
+        r.hset('CAMP:4:COUNTER', 'ATTEMPTED_CALLS', '1')
+        payload = bytes(json.dumps({
+            'type': 'Dial', 'id_campaign': '4', 'contact_id': '1',
+            'phone_number': '6093017590', 'call_type': 'to_pstn',
+            'dialstatus': 'BUSY',
+        }), encoding='utf8')
+        with patch.object(AverageWorker, '_notify_dialer_event'), \
+             patch.object(naive_mod, 'SEND_REPORTS_AGG_TTL_SEC', 10.0), \
+             patch.object(
+                 AverageWorker, 'get_dialer_connection',
+                 wraps=AverageWorker.get_dialer_connection,
+             ) as get_conn:
+            j1 = GearmanJob(None, None, b'send-reports',
+                            bytes(str(uuid.uuid4()), 'utf8'), payload)
+            AverageWorker.send_reports(self.worker, j1)
+            sql_after_first = get_conn.call_count  # insert_job + agg + finish_job
+            r.hset('CAMP:4:COUNTER', 'ATTEMPTED_CALLS', '2')
+            j2 = GearmanJob(None, None, b'send-reports',
+                            bytes(str(uuid.uuid4()), 'utf8'), payload)
+            AverageWorker.send_reports(self.worker, j2)
+            # 2º job dentro de la ventana: solo insert_job + finish_job (2),
+            # sin abrir conexión extra para COUNT(*)/GROUP BY/UPDATE campaign.
+            self.assertEqual(get_conn.call_count - sql_after_first, 2)
+        self.assertEqual(r.hget('CAMP:4:COUNTER_PREV', 'ATTEMPTED_CALLS'), '2')
+
+    def test_almost_no_contacts_throttled(self):
+        self._seed_contacts_consumed_for_autofinalize()
+        # Dejar 1 contacto CREATED de >20 no aplica aquí: poner 1 PENDIENTE para
+        # no entrar en auto-finalize y que corra el bloque ALMOST_NO_CONTACTS.
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            conn.cursor().execute(
+                'UPDATE contact_in_campaign SET final_status = %s '
+                'WHERE id_campaign = 4 AND id_contact = 1',
+                (PENDING_ATTEMPTS,),
+            )
+        AverageWorker._ALMOST_NO_CONTACTS_TS.clear()
+        events = []
+        with patch.object(AverageWorker, '_notify_dialer_event',
+                          side_effect=lambda p: events.append(json.loads(p))), \
+             patch.object(naive_mod, 'ALMOST_NO_CONTACTS_INTERVAL_SEC', 60.0):
+            AverageWorker.campaign_is_active(4)
+            AverageWorker.campaign_is_active(4)
+            AverageWorker.campaign_is_active(4)
+        almost = [e for e in events if e.get('type') == 'ALMOST_NO_CONTACTS']
+        self.assertEqual(len(almost), 1)
+
     def test_stop_campaign_resets_calls_counter(self):
         AverageWorker.connect_redis_dialer()
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 5)
@@ -2971,7 +3674,10 @@ class MyTestSuite(unittest.TestCase):
         AverageWorker.REDIS_DIALER_CONNECTION.set(
             'OML:CALLS:PHASE:4:1', PHASE_ONCALL, ex=3600,
         )
+        AverageWorker._index_phase_key(4, 1, 'OML:CALLS:PHASE:4:1')
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 1)
+        orig_agendas = AverageWorker.no_active_agendas
+        orig_notify = AverageWorker._notify_dialer_event
         AverageWorker.no_active_agendas = MagicMock(return_value=True)
         AverageWorker._notify_dialer_event = MagicMock()
         try:
@@ -2989,7 +3695,8 @@ class MyTestSuite(unittest.TestCase):
                 PHASE_ONCALL,
             )
         finally:
-            del AverageWorker.no_active_agendas
+            AverageWorker.no_active_agendas = orig_agendas
+            AverageWorker._notify_dialer_event = orig_notify
 
     def test_auto_finalize_deferred_while_pending_incidence(self):
         """No finalizar si hay incidencia PENDING_ATTEMPTS en Postgres."""
@@ -3008,6 +3715,8 @@ class MyTestSuite(unittest.TestCase):
             'NO CONTACTS WITH PENDING ATTEMPTS',
             0,
         )
+        orig_agendas = AverageWorker.no_active_agendas
+        orig_notify = AverageWorker._notify_dialer_event
         AverageWorker.no_active_agendas = MagicMock(return_value=True)
         AverageWorker._notify_dialer_event = MagicMock()
         try:
@@ -3018,7 +3727,8 @@ class MyTestSuite(unittest.TestCase):
                 cur.execute('SELECT dialer_status FROM campaign WHERE id = 4')
                 self.assertEqual(cur.fetchone()[0], ACTIVE)
         finally:
-            del AverageWorker.no_active_agendas
+            AverageWorker.no_active_agendas = orig_agendas
+            AverageWorker._notify_dialer_event = orig_notify
 
     def test_auto_finalize_when_drained(self):
         """Sin pendientes, sin incidencia, sin phase keys → FINALIZED + reset."""
@@ -3026,6 +3736,8 @@ class MyTestSuite(unittest.TestCase):
         AverageWorker.connect_redis_dialer()
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 2)
         AverageWorker._init_campaign_channel_phases(4)
+        orig_agendas = AverageWorker.no_active_agendas
+        orig_notify = AverageWorker._notify_dialer_event
         AverageWorker.no_active_agendas = MagicMock(return_value=True)
         AverageWorker._notify_dialer_event = MagicMock()
         try:
@@ -3040,7 +3752,8 @@ class MyTestSuite(unittest.TestCase):
                 0,
             )
         finally:
-            del AverageWorker.no_active_agendas
+            AverageWorker.no_active_agendas = orig_agendas
+            AverageWorker._notify_dialer_event = orig_notify
 
     def _seed_acd_nodes_registry(self, *node_ids):
         """Ensure audit_active_channels does not bail on empty OML:ACD:NODES."""
@@ -3727,7 +4440,8 @@ class MyTestSuite(unittest.TestCase):
             )
         AverageWorker.get_campaign_max_available_channels.cache_clear()
 
-    def test_schedule_contact_skips_when_at_max_channels(self):
+    @patch.object(SchedulerWorker, 'is_allowed_to_call', return_value=(True, None))
+    def test_schedule_contact_skips_when_at_max_channels(self, _allowed):
         self._set_campaign_active(4, max_channels=3)
         AverageWorker.connect_redis_dialer()
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 3)
@@ -3751,7 +4465,8 @@ class MyTestSuite(unittest.TestCase):
         finally:
             SchedulerWorker.trigger_acd_dial = original_trigger
 
-    def test_schedule_contact_reserves_channel_when_capacity(self):
+    @patch.object(SchedulerWorker, 'is_allowed_to_call', return_value=(True, None))
+    def test_schedule_contact_reserves_channel_when_capacity(self, _allowed):
         self._set_campaign_active(4, max_channels=3)
         AverageWorker.connect_redis_dialer()
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 1)
@@ -3776,7 +4491,8 @@ class MyTestSuite(unittest.TestCase):
         finally:
             SchedulerWorker.trigger_acd_dial = original_trigger
 
-    def test_schedule_contact_rolls_back_on_gearman_failure(self):
+    @patch.object(SchedulerWorker, 'is_allowed_to_call', return_value=(True, None))
+    def test_schedule_contact_rolls_back_on_gearman_failure(self, _allowed):
         self._set_campaign_active(4, max_channels=3)
         AverageWorker.connect_redis_dialer()
         AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 1)
@@ -3798,6 +4514,51 @@ class MyTestSuite(unittest.TestCase):
             self.assertEqual(status, STATUS_CREATED)
         finally:
             SchedulerWorker.trigger_acd_dial = original_trigger
+
+    def test_schedule_contact_outside_hours_does_not_dial_or_reserve(self):
+        """Reintento/agenda fuera de franja: no disca, no reserva, requeue CREATED."""
+        self._set_campaign_active(4, max_channels=5)
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        r.set('OML:CALLS:4:DIALER', 0)
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            conn.cursor().execute(
+                'UPDATE contact_in_campaign SET status = %s '
+                'WHERE id_campaign = 4 AND id_contact = 1',
+                (STATUS_SELECTED_CALL,),
+            )
+        with patch.object(SchedulerWorker, 'is_allowed_to_call',
+                          return_value=(False, ('extra',))), \
+             patch.object(SchedulerWorker, '_schedule_next_process_campaign',
+                          return_value=True) as nxt, \
+             patch.object(SchedulerWorker, '_reserve_dialer_channel') as reserve, \
+             patch.object(SchedulerWorker, 'trigger_acd_dial') as trigger:
+            result = SchedulerWorker.schedule_contact('6093017590', 4, 1)
+        self.assertEqual(result, 'Skipped: not allowed to call (hours)')
+        trigger.assert_not_called()
+        reserve.assert_not_called()
+        nxt.assert_called_once_with(4, ('extra',), background=True)
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 0)
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                'SELECT status FROM contact_in_campaign '
+                'WHERE id_campaign = 4 AND id_contact = 1',
+            )
+            self.assertEqual(cur.fetchone()[0], STATUS_CREATED)
+
+    def test_schedule_contact_outside_hours_without_contact_id_skips(self):
+        self._set_campaign_active(4, max_channels=5)
+        with patch.object(SchedulerWorker, 'is_allowed_to_call',
+                          return_value=(False, None)), \
+             patch.object(SchedulerWorker, '_mark_contact_status_created') as mark, \
+             patch.object(SchedulerWorker, '_reserve_dialer_channel') as reserve, \
+             patch.object(SchedulerWorker, 'trigger_acd_dial') as trigger:
+            result = SchedulerWorker.schedule_contact('6093017590', 4, None)
+        self.assertEqual(result, 'Skipped: not allowed to call (hours)')
+        mark.assert_not_called()
+        reserve.assert_not_called()
+        trigger.assert_not_called()
 
     def test_app_registers_audit_active_channels_job(self):
         # No importar app.py (llama gm_worker.work() a nivel de módulo)
@@ -4241,6 +5002,84 @@ class MyTestSuite(unittest.TestCase):
             AverageWorker.REDIS_DIALER_CONNECTION.get('OML:CALLS:PHASE:4:1:ooo-1'),
         )
 
+    def _reserve_then_answer(self, target_phase, callid='race-call-1'):
+        AverageWorker.connect_redis_dialer()
+        AverageWorker._clear_campaign_channel_phases(4)  # estado limpio (loops)
+        AverageWorker._clear_campaign_reserve_index(4)
+        AverageWorker._init_campaign_channel_phases(4)
+        self._set_campaign_active(4, max_channels=5)
+        AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 0)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        self.assertTrue(
+            AverageWorker._transition_channel_phase(4, 1, callid, target_phase))
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        # Post-ANSWER: la key sin callid ya no existe, solo la key con callid.
+        self.assertIsNone(r.get('OML:CALLS:PHASE:4:1'))
+        self.assertEqual(r.get(f'OML:CALLS:PHASE:4:1:{callid}'), target_phase)
+        return r
+
+    def test_reserve_blocked_while_waiting_agent_or_oncall(self):
+        """Contacto contestado (key con callid) no se puede reservar de nuevo."""
+        for target in (PHASE_WAITING_AGENT, PHASE_ONCALL):
+            r = self._reserve_then_answer(target)
+            calls_before = int(r.get('OML:CALLS:4:DIALER'))
+            phases_before = AverageWorker.get_campaign_channel_phases(4)
+            self.assertEqual(
+                AverageWorker._reserve_dialer_channel(4, 1), RESERVE_PHASE_EXISTS,
+                msg=f'target={target}',
+            )
+            self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), calls_before)
+            self.assertEqual(
+                AverageWorker.get_campaign_channel_phases(4), phases_before)
+            self.assertIsNone(r.get('OML:CALLS:PHASE:4:1'))
+
+    def test_reserve_blocked_returns_live_phase_from_lua(self):
+        r = self._reserve_then_answer(PHASE_ONCALL)
+        result = r.eval(
+            naive_mod._RESERVE_CHANNEL_LUA, 8,
+            'OML:CALLS:4:DIALER',
+            AverageWorker._channels_hash_key(4),
+            AverageWorker._phase_contact_key(4, 1),
+            AverageWorker._reserve_ts_key(4, 1),
+            AverageWorker._phase_idx_camp_key(4),
+            AverageWorker._phase_idx_contact_key(4, 1),
+            AverageWorker._reserve_idx_key(4),
+            naive_mod.CALLS_CAMPAIGN_INDEX_KEY,
+            5, PHASE_RINGING, str(int(time.time())), 120, 14400, '1', '4',
+        )
+        self.assertEqual(int(result[0]), 0)
+        self.assertEqual(result[2], 'phase_exists')
+        self.assertEqual(result[3], PHASE_ONCALL)
+
+    def test_reserve_allowed_after_finalize_of_answered_call(self):
+        r = self._reserve_then_answer(PHASE_WAITING_AGENT)
+        AverageWorker._decrement_calls_once(
+            4, 1, 'race-call-1', context='test_finalize', use_dedup=True,
+        )
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 0)
+        self.assertEqual(r.scard('OML:CALLS:PHASE_IDX:4:1'), 0)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 1)
+
+    def test_reserve_prunes_expired_callid_member_and_reserves(self):
+        """Key con callid expirada por TTL: se poda del índice y se permite reservar."""
+        r = self._reserve_then_answer(PHASE_WAITING_AGENT)
+        stale = 'OML:CALLS:PHASE:4:1:race-call-1'
+        r.delete(stale)  # simula expiración por TTL (el índice conserva el miembro)
+        self.assertIn(stale, {
+            m.decode() if isinstance(m, bytes) else m
+            for m in r.smembers('OML:CALLS:PHASE_IDX:4:1')
+        })
+        r.set('OML:CALLS:4:DIALER', 0)
+        AverageWorker._init_campaign_channel_phases(4)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        members = {
+            m.decode() if isinstance(m, bytes) else m
+            for m in r.smembers('OML:CALLS:PHASE_IDX:4:1')
+        }
+        self.assertNotIn(stale, members)
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 1)
+
     def test_reserve_idempotent_same_contact(self):
         AverageWorker.connect_redis_dialer()
         AverageWorker._init_campaign_channel_phases(4)
@@ -4255,6 +5094,89 @@ class MyTestSuite(unittest.TestCase):
         self.assertEqual(
             int(AverageWorker.REDIS_DIALER_CONNECTION.get('OML:CALLS:4:DIALER')), 1,
         )
+
+    def test_attempt_contact_failure_releases_reservation(self):
+        """Si attempt_contact lanza, no queda OML:CALLS+1 ni phase key huérfana."""
+        self._set_campaign_active(4, max_channels=10)
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        AverageWorker._init_campaign_channel_phases(4)
+        r.set('OML:CALLS:4:DIALER', 0)
+        orig_attempt = AverageWorker.attempt_contact
+        AverageWorker.attempt_contact = MagicMock(
+            side_effect=RuntimeError('gearman down'),
+        )
+        calls = {'n': 0}
+        orig_active = AverageWorker.campaign_is_active
+
+        def _active(_cid):
+            calls['n'] += 1
+            return calls['n'] == 1
+
+        AverageWorker.campaign_is_active = _active
+        try:
+            with patch.object(AverageWorker, 'is_allowed_to_call',
+                              return_value=(True, None)), \
+                 patch.object(AverageWorker, 'allowed_parallel_contact_attempts',
+                              return_value=1), \
+                 patch.object(AverageWorker, 'allowed_calls_prority_percentage',
+                              return_value=1), \
+                 patch.object(AverageWorker, '_caps_batch_should_abort',
+                              return_value=(False, '')), \
+                 patch.object(naive_mod, 'try_consume_global_caps',
+                              return_value=(True, '')):
+                with self.assertRaises(RuntimeError):
+                    AverageWorker.process_campaign_inside(4)
+        finally:
+            AverageWorker.attempt_contact = orig_attempt
+            AverageWorker.campaign_is_active = orig_active
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 0)
+        self.assertEqual(r.scard('OML:CALLS:PHASE_IDX:4'), 0)
+        self.assertEqual(AverageWorker._in_flight_contact_ids(4), set())
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                'SELECT COUNT(*) FROM contact_in_campaign '
+                'WHERE id_campaign = 4 AND status = %s', (STATUS_SELECTED_CALL,),
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_process_contact_error_before_dial_releases_reservation(self):
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        AverageWorker._init_campaign_channel_phases(4)
+        r.set('OML:CALLS:4:DIALER', 0)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 1)
+        job = GearmanJob(
+            None, None, b'process-contact', bytes(str(uuid.uuid4()), encoding='utf8'),
+            self.encode_payload({'contact': [1, 4, '6093017590'], 'id_campaign': 4}),
+        )
+        with patch.object(AverageWorker, 'is_blacklisted', return_value=False), \
+             patch.object(AverageWorker, 'get_campaign_status',
+                          side_effect=RuntimeError('db down')):
+            with self.assertRaises(RuntimeError):
+                AverageWorker.process_contact(self.worker, job)
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 0)
+        self.assertEqual(AverageWorker._in_flight_contact_ids(4), set())
+
+    def test_process_contact_error_does_not_double_decrement(self):
+        """Rama interna ya liberó el cupo; el except externo es no-op por dedup."""
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        AverageWorker._init_campaign_channel_phases(4)
+        r.set('OML:CALLS:4:DIALER', 0)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 2), RESERVE_OK)
+        job = GearmanJob(
+            None, None, b'process-contact', bytes(str(uuid.uuid4()), encoding='utf8'),
+            self.encode_payload({'contact': [1, 4, '6093017590'], 'id_campaign': 4}),
+        )
+        with patch.object(AverageWorker, 'is_blacklisted', return_value=False), \
+             patch.object(AverageWorker, 'trigger_acd_dial', return_value=False):
+            AverageWorker.process_contact(self.worker, job)
+        # interno liberó contacto 1; contacto 2 sigue reservado
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 1)
 
     def test_rollback_then_channel_destroyed_single_decr(self):
         AverageWorker.connect_redis_dialer()
@@ -4339,6 +5261,8 @@ class MyTestSuite(unittest.TestCase):
     def test_lost_lease_exits_process_campaign_inside(self):
         AverageWorker.connect_redis_dialer()
         self._set_campaign_active(4)
+        orig_active = AverageWorker.campaign_is_active
+        orig_renew = AverageWorker._renew_process_campaign_lock
         AverageWorker.campaign_is_active = MagicMock(return_value=True)
         AverageWorker._renew_process_campaign_lock = MagicMock(return_value=False)
         try:
@@ -4347,8 +5271,8 @@ class MyTestSuite(unittest.TestCase):
             # no debe haber entrado a take_contacts / dial
             AverageWorker.campaign_is_active.assert_called()
         finally:
-            del AverageWorker.campaign_is_active
-            del AverageWorker._renew_process_campaign_lock
+            AverageWorker.campaign_is_active = orig_active
+            AverageWorker._renew_process_campaign_lock = orig_renew
 
     def test_reserve_phase_exists_does_not_mark_created(self):
         """Fallo por phase viva no debe reencolar el contacto a CREATED."""
@@ -4377,7 +5301,8 @@ class MyTestSuite(unittest.TestCase):
             )
             self.assertEqual(cur.fetchone()[0], STATUS_SELECTED_CALL)
 
-    def test_schedule_contact_phase_exists_skips_without_created(self):
+    @patch.object(SchedulerWorker, 'is_allowed_to_call', return_value=(True, None))
+    def test_schedule_contact_phase_exists_skips_without_created(self, _allowed):
         self._set_campaign_active(4, max_channels=5)
         AverageWorker.connect_redis_dialer()
         AverageWorker._init_campaign_channel_phases(4)
@@ -4432,6 +5357,7 @@ class MyTestSuite(unittest.TestCase):
         AverageWorker._init_campaign_channel_phases(4)
         r.set('OML:CALLS:4:DIALER', 2)
         r.set('OML:CALLS:PHASE:4:1:call-1', PHASE_ONCALL, ex=3600)
+        AverageWorker._index_phase_key(4, 1, 'OML:CALLS:PHASE:4:1:call-1')
         with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
             cur = conn.cursor()
             cur.execute(
@@ -4460,7 +5386,7 @@ class MyTestSuite(unittest.TestCase):
         r = AverageWorker.REDIS_DIALER_CONNECTION
         AverageWorker._init_campaign_channel_phases(4)
         r.set('OML:CALLS:4:DIALER', 0)
-        r.set('OML:CALLS:RESERVE_TS:4:1', str(int(time.time())), ex=120)
+        AverageWorker._index_reserve_ts(4, 1, ts=int(time.time()))
         with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
             cur = conn.cursor()
             cur.execute(
@@ -4485,7 +5411,9 @@ class MyTestSuite(unittest.TestCase):
         r.hset('CAMP:4:CHANNELS', mapping={PHASE_RINGING: 2, PHASE_ONCALL: 1})
         r.set('OML:CALLS:PHASE:4:1', PHASE_RINGING, ex=3600)
         r.set('OML:CALLS:PHASE:4:2', PHASE_ONCALL, ex=3600)
-        r.set('OML:CALLS:RESERVE_TS:4:1', str(int(time.time())), ex=120)
+        AverageWorker._index_phase_key(4, 1, 'OML:CALLS:PHASE:4:1')
+        AverageWorker._index_phase_key(4, 2, 'OML:CALLS:PHASE:4:2')
+        AverageWorker._index_reserve_ts(4, 1, ts=int(time.time()))
         AverageWorker._align_phases_after_audit_down(4, 0)
         phases = AverageWorker.get_campaign_channel_phases(4)
         self.assertEqual(phases['TOTAL'], 0)
@@ -4498,14 +5426,19 @@ class MyTestSuite(unittest.TestCase):
         r = AverageWorker.REDIS_DIALER_CONNECTION
         now = int(time.time())
         # 2 ONCALL + 1 WAITING + 3 RINGING viejos; target=2 → solo RINGING
-        r.set('OML:CALLS:PHASE:4:1', PHASE_ONCALL, ex=3600)
-        r.set('OML:CALLS:PHASE:4:2', PHASE_ONCALL, ex=3600)
-        r.set('OML:CALLS:PHASE:4:3', PHASE_WAITING_AGENT, ex=3600)
-        r.set('OML:CALLS:PHASE:4:4', PHASE_RINGING, ex=3600)
-        r.set('OML:CALLS:PHASE:4:5', PHASE_RINGING, ex=3600)
-        r.set('OML:CALLS:PHASE:4:6', PHASE_RINGING, ex=3600)
+        for cid, phase in (
+            (1, PHASE_ONCALL),
+            (2, PHASE_ONCALL),
+            (3, PHASE_WAITING_AGENT),
+            (4, PHASE_RINGING),
+            (5, PHASE_RINGING),
+            (6, PHASE_RINGING),
+        ):
+            key = f'OML:CALLS:PHASE:4:{cid}'
+            r.set(key, phase, ex=3600)
+            AverageWorker._index_phase_key(4, cid, key)
         for cid in (4, 5, 6):
-            r.set(f'OML:CALLS:RESERVE_TS:4:{cid}', str(now - 60), ex=120)
+            AverageWorker._index_reserve_ts(4, cid, ts=now - 60)
         AverageWorker._align_phases_after_audit_down(4, 2)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:1'), PHASE_ONCALL)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:2'), PHASE_ONCALL)
@@ -4521,8 +5454,10 @@ class MyTestSuite(unittest.TestCase):
         now = int(time.time())
         r.set('OML:CALLS:PHASE:4:1', PHASE_RINGING, ex=3600)
         r.set('OML:CALLS:PHASE:4:2', PHASE_RINGING, ex=3600)
-        r.set('OML:CALLS:RESERVE_TS:4:1', str(now), ex=120)       # reciente
-        r.set('OML:CALLS:RESERVE_TS:4:2', str(now - 60), ex=120)  # viejo
+        AverageWorker._index_phase_key(4, 1, 'OML:CALLS:PHASE:4:1')
+        AverageWorker._index_phase_key(4, 2, 'OML:CALLS:PHASE:4:2')
+        AverageWorker._index_reserve_ts(4, 1, ts=now)       # reciente
+        AverageWorker._index_reserve_ts(4, 2, ts=now - 60)  # viejo
         AverageWorker._align_phases_after_audit_down(4, 1)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:1'), PHASE_RINGING)
         self.assertIsNone(r.get('OML:CALLS:PHASE:4:2'))
@@ -4531,13 +5466,156 @@ class MyTestSuite(unittest.TestCase):
         """Solo ONCALL en exceso → no borra nada (fail-safe)."""
         AverageWorker.connect_redis_dialer()
         r = AverageWorker.REDIS_DIALER_CONNECTION
-        r.set('OML:CALLS:PHASE:4:1', PHASE_ONCALL, ex=3600)
-        r.set('OML:CALLS:PHASE:4:2', PHASE_ONCALL, ex=3600)
-        r.set('OML:CALLS:PHASE:4:3', PHASE_WAITING_AGENT, ex=3600)
+        for cid, phase in (
+            (1, PHASE_ONCALL),
+            (2, PHASE_ONCALL),
+            (3, PHASE_WAITING_AGENT),
+        ):
+            key = f'OML:CALLS:PHASE:4:{cid}'
+            r.set(key, phase, ex=3600)
+            AverageWorker._index_phase_key(4, cid, key)
         AverageWorker._align_phases_after_audit_down(4, 1)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:1'), PHASE_ONCALL)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:2'), PHASE_ONCALL)
         self.assertEqual(r.get('OML:CALLS:PHASE:4:3'), PHASE_WAITING_AGENT)
+
+    def test_process_event_skips_progress_and_proceeding(self):
+        AverageWorker.connect_redis_dialer()
+        AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 3)
+        AverageWorker.GM_CLIENT.submit_job = MagicMock()
+        for status in ('PROGRESS', 'PROCEEDING'):
+            AverageWorker.GM_CLIENT.submit_job.reset_mock()
+            event = {
+                'type': 'Dial',
+                'dialstatus': status,
+                'call_type': 'to_pstn',
+                'id_campaign': '4',
+                'contact_id': '1',
+                'phone_number': '6093017590',
+                'callid': f'skip-{status.lower()}',
+            }
+            job = GearmanJob(
+                None, None, b'process-event',
+                bytes(str(uuid.uuid4()), encoding='utf8'),
+                bytes(json.dumps(event), encoding='UTF8'),
+            )
+            AverageWorker.process_event(self.worker, job)
+            AverageWorker.GM_CLIENT.submit_job.assert_not_called()
+        self.assertEqual(
+            int(AverageWorker.REDIS_DIALER_CONNECTION.get('OML:CALLS:4:DIALER')),
+            3,
+        )
+
+    def test_process_event_decrements_even_if_handle_fail_raises(self):
+        AverageWorker.connect_redis_dialer()
+        AverageWorker._init_campaign_channel_phases(4)
+        AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 2)
+        AverageWorker.GM_CLIENT.submit_job = MagicMock()
+        orig = AverageWorker.handle_fail_event
+        AverageWorker.handle_fail_event = MagicMock(
+            side_effect=RuntimeError('db down'),
+        )
+        try:
+            event = {
+                'type': 'Dial',
+                'dialstatus': 'BUSY',
+                'call_type': 'to_pstn',
+                'id_campaign': '4',
+                'contact_id': '1',
+                'phone_number': '6093017590',
+                'callid': 'fail-raise-1',
+            }
+            job = GearmanJob(
+                None, None, b'process-event',
+                bytes(str(uuid.uuid4()), encoding='utf8'),
+                bytes(json.dumps(event), encoding='UTF8'),
+            )
+            with self.assertRaises(RuntimeError):
+                AverageWorker.process_event(self.worker, job)
+            self.assertEqual(
+                int(AverageWorker.REDIS_DIALER_CONNECTION.get(
+                    'OML:CALLS:4:DIALER',
+                )),
+                1,
+            )
+        finally:
+            AverageWorker.handle_fail_event = orig
+
+    def test_apply_incidence_rule_schedule_agenda_background(self):
+        AverageWorker.connect_redis_dialer()
+        AverageWorker.GM_CLIENT.submit_job = MagicMock()
+        with psycopg.connect(AverageWorker.POSTGRES_DIALER_CONNECTION_STR) as conn:
+            cur = conn.cursor()
+            applied = AverageWorker.apply_incidence_rule(
+                cur,
+                incidence_rule=(60, 3, 1),
+                contact_id=1,
+                id_campaign=4,
+                status=STATUS_TERMINATED,
+                status_type='',
+                phone_number='6093017590',
+            )
+            self.assertTrue(applied)
+        args, kwargs = AverageWorker.GM_CLIENT.submit_job.call_args
+        self.assertEqual(args[0], 'schedule-agenda')
+        self.assertTrue(kwargs.get('background'))
+
+    def test_backfill_calls_indices_registers_legacy_keys(self):
+        import backfill_calls_indices as bf
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        r.set('OML:CALLS:PHASE:4:1', PHASE_RINGING, ex=3600)
+        r.set('OML:CALLS:PHASE:4:2:call-2', PHASE_ONCALL, ex=3600)
+        r.set('OML:CALLS:RESERVE_TS:4:1', str(int(time.time())), ex=120)
+        stats = bf.backfill(r)
+        self.assertEqual(stats['phase'], 2)
+        self.assertEqual(stats['reserve'], 1)
+        live = dict(AverageWorker._live_phase_keys(4))
+        self.assertEqual(live['OML:CALLS:PHASE:4:1'], PHASE_RINGING)
+        self.assertEqual(live['OML:CALLS:PHASE:4:2:call-2'], PHASE_ONCALL)
+        self.assertEqual(AverageWorker._in_flight_contact_ids(4), {'1', '2'})
+        self.assertIsNotNone(r.zscore('OML:CALLS:RESERVE_IDX:4', '1'))
+        self.assertTrue(r.sismember(naive_mod.CALLS_CAMPAIGN_INDEX_KEY, '4'))
+        # idempotente
+        bf.backfill(r)
+        self.assertEqual(r.scard('OML:CALLS:PHASE_IDX:4'), 2)
+        # dry-run no escribe
+        r.delete('OML:CALLS:PHASE_IDX:4')
+        bf.backfill(r, dry_run=True)
+        self.assertEqual(r.scard('OML:CALLS:PHASE_IDX:4'), 0)
+
+    def test_finalize_keeps_campaign_index_when_live_keys_remain(self):
+        """val==0 por drift del contador no debe ocultar phase keys vivas."""
+        AverageWorker.connect_redis_dialer()
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        AverageWorker._init_campaign_channel_phases(4)
+        r.set('OML:CALLS:4:DIALER', 1)
+        for cid, callid in ((1, 'c1'), (2, 'c2')):
+            key = f'OML:CALLS:PHASE:4:{cid}:{callid}'
+            r.set(key, PHASE_ONCALL, ex=3600)
+            AverageWorker._index_phase_key(4, cid, key)
+        r.sadd(naive_mod.CALLS_CAMPAIGN_INDEX_KEY, '4')
+        self.assertTrue(AverageWorker._decrement_calls_once(4, 1, 'c1', context='t'))
+        self.assertEqual(int(r.get('OML:CALLS:4:DIALER')), 0)
+        # contacto 2 sigue en vuelo y visible
+        self.assertEqual(AverageWorker._in_flight_contact_ids(4), {'2'})
+        self.assertTrue(r.sismember(naive_mod.CALLS_CAMPAIGN_INDEX_KEY, '4'))
+
+    def test_reserve_indexes_phase_and_calls_index(self):
+        AverageWorker.connect_redis_dialer()
+        AverageWorker._init_campaign_channel_phases(4)
+        AverageWorker.REDIS_DIALER_CONNECTION.set('OML:CALLS:4:DIALER', 0)
+        self.assertEqual(AverageWorker._reserve_dialer_channel(4, 1), RESERVE_OK)
+        r = AverageWorker.REDIS_DIALER_CONNECTION
+        phase_key = 'OML:CALLS:PHASE:4:1'
+        self.assertEqual(r.get(phase_key), PHASE_RINGING)
+        self.assertTrue(r.sismember('OML:CALLS:PHASE_IDX:4', phase_key))
+        self.assertTrue(r.sismember('OML:CALLS:PHASE_IDX:4:1', phase_key))
+        self.assertTrue(r.sismember(naive_mod.CALLS_CAMPAIGN_INDEX_KEY, '4'))
+        self.assertIsNotNone(r.zscore('OML:CALLS:RESERVE_IDX:4', '1'))
+        live = AverageWorker._live_phase_keys(4)
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0][0], phase_key)
 
     def test_reset_clears_channel_phases(self):
         AverageWorker.connect_redis_dialer()
@@ -4550,6 +5628,7 @@ class MyTestSuite(unittest.TestCase):
         AverageWorker.REDIS_DIALER_CONNECTION.set(
             'OML:CALLS:PHASE:4:1:x', PHASE_ONCALL, ex=3600,
         )
+        AverageWorker._index_phase_key(4, 1, 'OML:CALLS:PHASE:4:1:x')
         # sin force no debe borrar phase keys vivas
         skipped = AverageWorker.reset_dialer_calls_counter(4, reason='test-phases')
         self.assertFalse(skipped)
@@ -5038,6 +6117,300 @@ class StabilizationFixesUnitTests(unittest.TestCase):
             job.data = b'{"id_campaign": "4", "sync_omnileads": false}'
             AverageWorker.stop_campaign(MagicMock(), job)
             self.assertEqual(call_order, ['set_status', 'reset_counter'])
+
+
+
+class TestExitAmdHangupTaxonomy(unittest.TestCase):
+    """EXIT_AMD_HANGUP: fail-hit sin Contestador ni abandon de cola."""
+
+    def test_taxonomy(self):
+        import handler.naive as naive_mod
+        self.assertIn('EXIT_AMD_HANGUP', naive_mod.FAIL_HIT_STATUSES)
+        self.assertIn('EXIT_AMD_HANGUP', naive_mod.FAIL_NO_RULES_EVENTS)
+        self.assertIn('EXIT_AMD_HANGUP', naive_mod.CALLS_DECR_DIAL_STATUSES)
+        self.assertNotIn('EXIT_AMD_HANGUP', naive_mod.ABANDON_STATUSES)
+        self.assertEqual(
+            naive_mod.NAME_TO_STATUS['EXIT_AMD_HANGUP'],
+            naive_mod.STATUS_AMD_HANGUP,
+        )
+        self.assertNotEqual(
+            naive_mod.NAME_TO_STATUS['EXIT_AMD_HANGUP'],
+            naive_mod.STATUS_AMD_MACHINE,
+        )
+
+
+class RedisIndexAndEventGuardrailTests(unittest.TestCase):
+    """Regresión estática: sin SCAN/KEYS en hot path + pre-lote."""
+
+    def test_hot_path_methods_do_not_use_scan_or_keys(self):
+        import inspect
+        methods = (
+            AverageWorker._decrement_calls_once,
+            AverageWorker._in_flight_contact_ids,
+            AverageWorker._campaign_has_recent_reserve,
+            AverageWorker._count_recent_reserves,
+            AverageWorker._align_phases_after_audit_down,
+            AverageWorker.audit_active_channels,
+            AverageWorker._live_phase_keys,
+        )
+        for method in methods:
+            src = inspect.getsource(method)
+            self.assertNotIn(
+                'scan_iter', src,
+                msg=f'{method.__name__} still uses scan_iter',
+            )
+            self.assertNotRegex(
+                src,
+                r'\.keys\(\s*[\'\"]OML:CALLS',
+                msg=f'{method.__name__} still uses Redis KEYS',
+            )
+
+    def test_process_campaign_pre_lote_abort_in_source(self):
+        import inspect
+        src = inspect.getsource(AverageWorker.process_campaign_inside)
+        self.assertIn('abort CAPS batch pre-lote', src)
+        self.assertIn('dials_done=0', src)
+        # Pausa tras abort pre-lote: evita bucle take_contacts/revert.
+        pre = src.split('abort CAPS batch pre-lote', 1)[1].split('try:', 1)[0]
+        self.assertIn('sleep(', pre)
+
+    def test_pre_lote_abort_sleeps_and_reverts(self):
+        """Con guardrail activo: revierte el lote, no disca y duerme."""
+        orig_abort = AverageWorker._caps_batch_should_abort
+        orig_active = AverageWorker.campaign_is_active
+        calls = {'n': 0}
+
+        def _active(_cid):
+            calls['n'] += 1
+            return calls['n'] == 1
+
+        AverageWorker._caps_batch_should_abort = MagicMock(
+            return_value=(True, 'process_event_backlog'),
+        )
+        AverageWorker.campaign_is_active = _active
+        try:
+            with patch.object(AverageWorker, 'is_allowed_to_call',
+                              return_value=(True, None)), \
+                 patch.object(AverageWorker, 'allowed_parallel_contact_attempts',
+                              return_value=2), \
+                 patch.object(AverageWorker, 'allowed_calls_prority_percentage',
+                              return_value=2), \
+                 patch.object(AverageWorker, 'get_campaign_max_available_channels',
+                              return_value=10), \
+                 patch.object(AverageWorker, '_get_calls_and_phases',
+                              return_value=(0, {})), \
+                 patch.object(AverageWorker, 'take_contacts',
+                              return_value=[(1, 4, '111'), (2, 4, '222')]), \
+                 patch.object(AverageWorker, 'resolve_dial_mode',
+                              return_value=(AverageWorker.DIAL_MODE_PROGRESSIVE, '')), \
+                 patch.object(AverageWorker, '_revert_unprocessed_contacts') as rev, \
+                 patch.object(AverageWorker, 'attempt_contact') as attempt, \
+                 patch.object(AverageWorker, '_reserve_dialer_channel') as reserve, \
+                 patch.object(naive_mod, 'sleep') as slp:
+                AverageWorker.process_campaign_inside(4)
+            rev.assert_called_once()
+            attempt.assert_not_called()
+            reserve.assert_not_called()
+            slp.assert_called()
+        finally:
+            AverageWorker._caps_batch_should_abort = orig_abort
+            AverageWorker.campaign_is_active = orig_active
+
+    def test_schedule_next_process_campaign_background_flag(self):
+        gm = MagicMock()
+        with patch.object(SchedulerWorker, 'GM_CLIENT', gm), \
+             patch.object(SchedulerWorker, 'get_next_allowed_date',
+                          return_value=datetime.datetime(2030, 1, 2, 8, 0, 0)):
+            self.assertTrue(
+                SchedulerWorker._schedule_next_process_campaign(4, None, background=True))
+            self.assertTrue(SchedulerWorker._schedule_next_process_campaign(4, None))
+        self.assertEqual(gm.submit_job.call_count, 2)
+        self.assertEqual(gm.submit_job.call_args_list[0].kwargs, {'background': True})
+        self.assertEqual(gm.submit_job.call_args_list[1].kwargs, {})
+        payload = json.loads(gm.submit_job.call_args_list[0].args[1])
+        self.assertEqual(payload['type'], 'process-campaign')
+        self.assertEqual(payload['datetime_start'], '02/01/30 08:00:00')
+        with patch.object(SchedulerWorker, 'GM_CLIENT', gm), \
+             patch.object(SchedulerWorker, 'get_next_allowed_date', return_value=None):
+            self.assertFalse(SchedulerWorker._schedule_next_process_campaign(4, None))
+
+    def test_time_between_calls_default_is_float(self):
+        from settings import default as settings_default
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TIME_BETWEEN_CALLS', None)
+            self.assertEqual(
+                settings_default._env_float('TIME_BETWEEN_CALLS', 0.5), 0.5)
+        with patch.dict(os.environ, {'TIME_BETWEEN_CALLS': ''}):
+            self.assertEqual(
+                settings_default._env_float('TIME_BETWEEN_CALLS', 0.5), 0.5)
+        with patch.dict(os.environ, {'TIME_BETWEEN_CALLS': 'abc'}):
+            self.assertEqual(
+                settings_default._env_float('TIME_BETWEEN_CALLS', 0.5), 0.5)
+        with patch.dict(os.environ, {'TIME_BETWEEN_CALLS': '2'}):
+            self.assertEqual(
+                settings_default._env_float('TIME_BETWEEN_CALLS', 0.5), 2.0)
+        self.assertIsInstance(settings_default.TIME_BETWEEN_CALLS, float)
+
+    def _run_campaign_cycles(self, contacts, sleep_stop_after):
+        """Ejecuta process_campaign_inside con sleep mockeado que corta tras N llamadas."""
+        class _Stop(Exception):
+            pass
+
+        sleeps = []
+
+        def _sleep(secs):
+            sleeps.append(secs)
+            if len(sleeps) >= sleep_stop_after:
+                raise _Stop()
+
+        with patch.object(AverageWorker, 'campaign_is_active', return_value=True), \
+             patch.object(AverageWorker, 'connect_redis_dialer'), \
+             patch.object(AverageWorker, 'is_allowed_to_call',
+                          return_value=(True, None)), \
+             patch.object(AverageWorker, 'allowed_parallel_contact_attempts',
+                          return_value=1), \
+             patch.object(AverageWorker, 'allowed_calls_prority_percentage',
+                          return_value=1), \
+             patch.object(AverageWorker, 'get_campaign_max_available_channels',
+                          return_value=10), \
+             patch.object(AverageWorker, '_get_calls_and_phases',
+                          return_value=(0, {})), \
+             patch.object(AverageWorker, 'take_contacts',
+                          return_value=contacts), \
+             patch.object(AverageWorker, '_recycle_stuck_selected_if_idle',
+                          return_value=False), \
+             patch.object(AverageWorker, 'resolve_dial_mode',
+                          return_value=(AverageWorker.DIAL_MODE_PROGRESSIVE, '')), \
+             patch.object(AverageWorker, '_caps_batch_should_abort',
+                          return_value=(False, '')), \
+             patch.object(AverageWorker, '_reserve_dialer_channel',
+                          return_value=RESERVE_OK), \
+             patch.object(AverageWorker, '_revert_unprocessed_contacts'), \
+             patch.object(AverageWorker, 'attempt_contact') as attempt, \
+             patch.object(naive_mod, 'try_consume_global_caps',
+                          return_value=(True, '')), \
+             patch.object(naive_mod, 'CAPS', 1), \
+             patch.object(naive_mod, 'TIME_BETWEEN_CALLS', 0.5), \
+             patch.object(naive_mod, 'sleep', side_effect=_sleep):
+            with self.assertRaises(_Stop):
+                AverageWorker.process_campaign_inside(4)
+        return sleeps, attempt
+
+    def test_caps_window_persists_across_small_batches(self):
+        """Lotes de 1 contacto con CAPS=1: el 2º ciclo debe esperar la ventana."""
+        sleeps, attempt = self._run_campaign_cycles(
+            [(1, 4, '111')], sleep_stop_after=2,
+        )
+        # 1ª pausa: pacing de ciclo (TIME_BETWEEN_CALLS) tras discar.
+        self.assertGreater(sleeps[0], 0)
+        self.assertLessEqual(sleeps[0], 0.5)
+        # 2ª pausa: espera CAPS en el mismo segundo (contador no se reinició).
+        self.assertLessEqual(sleeps[1], 1.0)
+        attempt.assert_called_once()
+
+    def test_idle_cycle_sleeps_with_default_time_between_calls(self):
+        sleeps, attempt = self._run_campaign_cycles([], sleep_stop_after=1)
+        self.assertEqual(sleeps, [0.5])
+        attempt.assert_not_called()
+
+    def test_origin_guardrails_non_blocking_and_negative_cache(self):
+        """
+        fetch_process_event_queued(force=False) no abre sockets en el hilo
+        llamador; OSError y ausencia de process-event dejan caché negativa
+        y una muestra fresca con backlog activa el guardrail.
+        """
+        import threading
+        from handler import origin_guardrails as og
+
+        og.stop_status_poller(timeout=1.0)
+        orig_cache = dict(og._STATUS_CACHE)
+        caller_ident = threading.get_ident()
+        socket_threads = []
+        release = threading.Event()
+
+        def _slow_fail(addr, timeout=1.5):
+            socket_threads.append(threading.get_ident())
+            release.wait(timeout=0.4)
+            raise OSError('gearman down')
+
+        class _FakeSock:
+            def __init__(self, payload):
+                self._payload = payload
+                self._sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def sendall(self, data):
+                self.assert_data = data
+
+            def settimeout(self, _t):
+                pass
+
+            def recv(self, _n):
+                if self._sent:
+                    return b''
+                self._sent = True
+                return self._payload
+
+        try:
+            og._POLLER_STOP.clear()
+            og._STATUS_CACHE.update(ts=0.0, queued=None, probed=False)
+            with patch.object(og.socket, 'create_connection',
+                              side_effect=_slow_fail):
+                t0 = time.monotonic()
+                for _ in range(10):
+                    self.assertIsNone(og.fetch_process_event_queued())
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.2)
+                release.set()
+                time.sleep(0.05)
+                self.assertNotIn(caller_ident, socket_threads)
+            og.stop_status_poller(timeout=1.0)
+
+            # Sin poller activo: probar sondeador directo y caché negativa.
+            with patch.object(og, '_ensure_poller_started'):
+                with patch.object(og.socket, 'create_connection',
+                                  side_effect=OSError('refused')):
+                    self.assertIsNone(og._probe_process_event_queued_once())
+                self.assertTrue(og._STATUS_CACHE['probed'])
+                self.assertIsNone(og._STATUS_CACHE['queued'])
+                self.assertIsNone(og.fetch_process_event_queued())
+
+                with patch.object(
+                    og.socket, 'create_connection',
+                    side_effect=lambda a, timeout=1.5: _FakeSock(
+                        b'other-fn\t3\t0\t1\n.\n'),
+                ):
+                    self.assertIsNone(og._probe_process_event_queued_once())
+                self.assertTrue(og._STATUS_CACHE['probed'])
+                self.assertIsNone(og._STATUS_CACHE['queued'])
+
+                with patch.object(
+                    og.socket, 'create_connection',
+                    side_effect=lambda a, timeout=1.5: _FakeSock(
+                        b'process-event\t220\t2\t4\n.\n'),
+                ):
+                    self.assertEqual(og._probe_process_event_queued_once(), 220)
+                self.assertEqual(og.fetch_process_event_queued(), 220)
+                block, reason = og.evaluate_backpressure_guardrails(
+                    active_calls=0, phase_total=0, ast_channels=0,
+                )
+                self.assertTrue(block)
+                self.assertEqual(reason, 'process_event_backlog')
+
+                # Muestra obsoleta → fail-open.
+                og._STATUS_CACHE['ts'] = time.monotonic() - 60.0
+                self.assertIsNone(og.fetch_process_event_queued())
+        finally:
+            release.set()
+            og.stop_status_poller(timeout=1.0)
+            og._POLLER_STOP.clear()
+            og._STATUS_CACHE.clear()
+            og._STATUS_CACHE.update(orig_cache)
 
 
 if __name__ == '__main__':

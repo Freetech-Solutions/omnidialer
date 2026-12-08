@@ -11,6 +11,7 @@
         <link rel="stylesheet" href="{{ url_for('static', filename='css/custom.css') }}" >
     </head>
     <body class="p-4">
+        <div class="text-end"><a href="{{ url_for('logout') }}" class="btn btn-sm btn-outline-secondary">Logout</a></div>
         <div hx-ext="ws,ws-transform-data" ws-connect="{{WEBSOCKET_SERVER}}"></div>
         <div id="modals-here"
              class="modal modal-blur fade"
