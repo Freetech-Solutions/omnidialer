@@ -63,7 +63,10 @@ REDIS_DIALER_PORT=${REDIS_PORT}
 REDIS_DIALER_DB=3
 
 # --- OML Websocket channel path (adjust if OML is running in other host)
-WEBSOCKET_SERVER=wss://${OML_HOSTNAME}/channels/omnidialer/0mn1d14l3r
+WEBSOCKET_SERVER=wss://${OML_HOSTNAME}/channels/omnidialer
+
+# --- Secret compartido entre componentes internos de OML (mismo valor que en OML)
+OML_INTERNAL_SECRET=CHANGE_ME_OML_INTERNAL_SECRET
 
 # --- Postgres dialer conn params
 POSTGRES_DIALER_USER=omnidialer
